@@ -1,8 +1,20 @@
 import os
 import sys
+import time
 import logging
+import traceback
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict
+
+_BOOT_STARTED = time.monotonic()
+
+
+def _boot_log(message: str) -> None:
+    elapsed = time.monotonic() - _BOOT_STARTED
+    print(f"[mcp-boot] +{elapsed:.2f}s {message}", flush=True)
+
+
+_boot_log(f"process started (pid={os.getpid()})")
 
 import anyio
 import httpx
@@ -15,18 +27,30 @@ from mcp.server.auth.settings import AuthSettings
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.transport_security import TransportSecuritySettings
 
+_boot_log("third-party imports complete")
+
 PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from app.auth import SECRET_KEY, ALGORITHM
+from app.config import config as app_config
 from app.database import SessionLocal
 from app.models import User
 
+SECRET_KEY = app_config.jwt_secret_key
+if not SECRET_KEY or not SECRET_KEY.strip():
+    raise RuntimeError(
+        "JWT_SECRET_KEY is required. Set it in the project-root .env file "
+        "or environment before starting the application."
+    )
+ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
+
+_boot_log("app imports complete")
+
 
 API_URL = os.getenv("API_URL", "http://127.0.0.1:8000")
-MCP_HOST = os.getenv("MCP_HOST", "127.0.0.1")
-MCP_PORT = int(os.getenv("MCP_PORT", "8001"))
+MCP_HOST = (os.getenv("MCP_HOST") or "127.0.0.1").strip()
+MCP_PORT = int((os.getenv("MCP_PORT") or "8001").strip())
 ISSUER_URL = os.getenv("ISSUER_URL", "http://127.0.0.1:8000")
 MCP_ALLOWED_HOSTS = [
     host.strip()
@@ -414,6 +438,15 @@ def cancel_order(order_number: str) -> CancelledOrderResult:
 # --------------------------------------------------
 
 if __name__ == "__main__":
-    mcp.run(
-        transport="streamable-http"
+    _boot_log(
+        f"starting streamable-http on {mcp.settings.host}:{mcp.settings.port}"
+        f"{mcp.settings.streamable_http_path}"
     )
+    try:
+        mcp.run(
+            transport="streamable-http"
+        )
+    except Exception:
+        traceback.print_exc()
+        sys.stderr.flush()
+        raise
