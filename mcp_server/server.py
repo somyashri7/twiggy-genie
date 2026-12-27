@@ -2,6 +2,7 @@ import os
 import sys
 import time
 import logging
+import faulthandler
 import traceback
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict
@@ -15,6 +16,9 @@ def _boot_log(message: str) -> None:
 
 
 _boot_log(f"process started (pid={os.getpid()})")
+# If imports stall on a cold instance, emit the active Python stack once so
+# deployment logs identify the blocking import or initialization call.
+faulthandler.dump_traceback_later(15, file=sys.stderr, repeat=False)
 
 import anyio
 import httpx
@@ -438,6 +442,8 @@ def cancel_order(order_number: str) -> CancelledOrderResult:
 # --------------------------------------------------
 
 if __name__ == "__main__":
+    faulthandler.cancel_dump_traceback_later()
+    _boot_log("module initialization complete")
     _boot_log(
         f"starting streamable-http on {mcp.settings.host}:{mcp.settings.port}"
         f"{mcp.settings.streamable_http_path}"
