@@ -2,6 +2,7 @@
 
 from collections import deque
 from pathlib import Path
+import math
 import os
 import signal
 import socket
@@ -32,8 +33,8 @@ def _parse_timeout_seconds(env_name: str, default: float) -> float:
         timeout = float(raw)
     except ValueError as exc:
         raise ValueError(f"{env_name} must be a positive number of seconds, got {raw!r}") from exc
-    if timeout <= 0:
-        raise ValueError(f"{env_name} must be greater than zero, got {timeout}")
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"{env_name} must be a positive finite number of seconds, got {timeout}")
     return timeout
 
 
