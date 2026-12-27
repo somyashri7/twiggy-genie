@@ -1,7 +1,10 @@
 import os
 import sys
+import logging
 from pathlib import Path
+from typing import Literal, NotRequired, TypedDict
 
+import anyio
 import httpx
 from jose import jwt, JWTError
 from pydantic import AnyHttpUrl
@@ -21,8 +24,122 @@ from app.models import User
 
 
 API_URL = os.getenv("API_URL", "http://127.0.0.1:8000")
+MCP_HOST = os.getenv("MCP_HOST", "127.0.0.1")
+MCP_PORT = int(os.getenv("MCP_PORT", "8001"))
+ISSUER_URL = os.getenv("ISSUER_URL", "http://127.0.0.1:8000")
 
-ISSUER_URL = "http://127.0.0.1:8000"
+
+class RestaurantResult(TypedDict, total=False):
+    id: str
+    name: str
+    city: str
+    cuisine: str
+    description: str
+    lat: float
+    lng: float
+    rating: float
+    open_hours: str
+    is_open: bool
+    price_band: int
+    distance_km: float | None
+    distance_reference: str | None
+    preparation_time_minutes: int | None
+    delivery_time_minutes: int | None
+    delivery_time_source: str | None
+
+
+class DishResult(TypedDict):
+    id: str
+    restaurant_id: str
+    name: str
+    veg_type: Literal["veg", "nonveg", "egg"]
+    jain_friendly: bool
+    spice_level: int
+    allergens: list[str]
+    price: int
+    prep_minutes: int
+    rating: float
+    description: NotRequired[str]
+
+
+class CartItemResult(TypedDict):
+    dish_id: str
+    name: str
+    price: float
+    quantity: int
+    subtotal: float
+
+
+class RestaurantSearchResult(TypedDict):
+    total: int
+    restaurants: list[RestaurantResult]
+
+
+class MenuResult(TypedDict):
+    restaurant: RestaurantResult
+    total_dishes: int
+    menu: list[DishResult]
+
+
+class AddToCartResult(TypedDict):
+    message: str
+    dish: str
+    quantity_added: int
+
+
+class CartResult(TypedDict):
+    items: list[CartItemResult]
+    total: float
+    restaurant: NotRequired[RestaurantResult | None]
+
+
+class OrderPreviewResult(TypedDict):
+    message: str
+    confirmation_id: str
+    restaurant: str
+    items: list[CartItemResult]
+    total: float
+    currency: str
+    expires_in_minutes: int
+    requires_extra_confirmation: NotRequired[bool | None]
+
+
+class PlacedOrderResult(TypedDict):
+    message: str
+    order_number: str
+    total: float
+    status: str
+
+
+class TrackedOrderResult(TypedDict):
+    order_number: str
+    items: list[CartItemResult]
+    total: float
+    status: str
+    created_at: str
+
+
+class CancelledOrderResult(TypedDict):
+    message: str
+    order_number: str
+    status: str
+
+
+class _ExpectedStreamCloseFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        if (
+            record.name == "mcp.server.streamable_http"
+            and record.getMessage() == "Error in standalone SSE writer"
+            and record.exc_info is not None
+            and isinstance(record.exc_info[1], anyio.ClosedResourceError)
+        ):
+            return False
+        return True
+
+
+# MCP 1.x logs DELETE-driven standalone SSE closure as an error; it is normal
+# session cleanup and is handled explicitly by the upstream 2.x transport.
+logging.getLogger("mcp.server.streamable_http").addFilter(_ExpectedStreamCloseFilter())
 
 
 # --------------------------------------------------
@@ -66,8 +183,8 @@ class TwiggyTokenVerifier(TokenVerifier):
 
 mcp = FastMCP(
     "Twiggy Genie",
-    host="127.0.0.1",
-    port=8001,
+    host=MCP_HOST,
+    port=MCP_PORT,
     instructions=(
         "Food ordering assistant tools. "
         "Always respect user dietary restrictions and allergens. "
@@ -147,14 +264,17 @@ def api_request(method: str, path: str, **kwargs):
 @mcp.tool()
 def search_restaurants(
     city: str,
-    diet: str = "veg",
+    diet: Literal["veg", "nonveg", "jain", "eggetarian"] = "veg",
     max_price: int | None = None,
     allergens: list[str] | None = None,
-    min_rating: float | None = None
-) -> dict:
+    min_rating: float | None = None,
+    search: str | None = None,
+    veg_type: Literal["veg", "nonveg", "egg"] | None = None,
+) -> RestaurantSearchResult:
     """
     Search available restaurants using city, dietary preferences,
-    allergen exclusions, maximum dish price and minimum rating.
+    allergen exclusions, maximum dish price, minimum rating and optional
+    dish or restaurant search terms.
     """
 
     return api_request(
@@ -168,6 +288,8 @@ def search_restaurants(
                 "max_price": max_price,
                 "allergens": allergens or [],
                 "min_rating": min_rating,
+                "search": search,
+                "veg_type": veg_type,
             }.items()
             if value is not None
         },
@@ -175,7 +297,7 @@ def search_restaurants(
 
 
 @mcp.tool()
-def get_menu(restaurant_id: str) -> dict:
+def get_menu(restaurant_id: str) -> MenuResult:
     """Retrieve all dishes and details for a restaurant."""
 
     return api_request(
@@ -188,7 +310,7 @@ def get_menu(restaurant_id: str) -> dict:
 def add_to_cart(
     dish_id: str,
     quantity: int = 1
-) -> dict:
+) -> AddToCartResult:
     """Add a dish to the authenticated user's shopping cart."""
 
     return api_request(
@@ -202,14 +324,14 @@ def add_to_cart(
 
 
 @mcp.tool()
-def view_cart() -> dict:
+def view_cart() -> CartResult:
     """View the authenticated user's current cart and total."""
 
     return api_request("GET", "/api/cart")
 
 
 @mcp.tool()
-def preview_order() -> dict:
+def preview_order() -> OrderPreviewResult:
     """
     Preview the complete cart and generate a confirmation ID.
     Never place an order using this tool alone.
@@ -223,7 +345,7 @@ def place_order(
     confirmation_id: str,
     customer_confirmed: bool,
     high_value_acknowledged: bool = False
-) -> dict:
+) -> PlacedOrderResult:
     """
     Place an order using a valid confirmation ID and explicit customer confirmation.
     For totals above ₹2,000, require additional customer approval.
@@ -237,13 +359,14 @@ def place_order(
         "/api/orders/place",
         json={
             "confirmation_id": confirmation_id,
+            "customer_confirmed": customer_confirmed,
             "high_value_acknowledged": high_value_acknowledged
         }
     )
 
 
 @mcp.tool()
-def track_order(order_number: str) -> dict:
+def track_order(order_number: str) -> TrackedOrderResult:
     """Check the status of an order belonging to the authenticated user."""
 
     return api_request(
@@ -253,7 +376,7 @@ def track_order(order_number: str) -> dict:
 
 
 @mcp.tool()
-def cancel_order(order_number: str) -> dict:
+def cancel_order(order_number: str) -> CancelledOrderResult:
     """Cancel an eligible order belonging to the authenticated user."""
 
     return api_request(

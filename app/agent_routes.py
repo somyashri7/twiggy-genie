@@ -4,7 +4,11 @@ from fastapi.responses import StreamingResponse
 import json
 from sqlalchemy.orm import Session
 
-from app.agent_service import AgentService, AgentServiceError
+from app.agent_service import (
+    AgentService,
+    AgentServiceError,
+    is_explicit_order_confirmation,
+)
 from app.auth import get_current_user, security
 from app.database import get_db
 from app.models import User
@@ -21,13 +25,7 @@ async def agent_chat_stream(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    lowered = data.message.lower()
-    explicit_confirmation = bool(
-        any(
-            phrase in lowered
-            for phrase in ("yes", "confirm", "place the order", "place order")
-        )
-    )
+    explicit_confirmation = is_explicit_order_confirmation(data.message)
 
     async def stream():
         try:
@@ -61,18 +59,7 @@ async def agent_chat(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    lowered = data.message.lower()
-    explicit_confirmation = bool(
-        any(
-            phrase in lowered
-            for phrase in (
-                "yes",
-                "confirm",
-                "place the order",
-                "place order",
-            )
-        )
-    )
+    explicit_confirmation = is_explicit_order_confirmation(data.message)
 
     try:
         service = AgentService(db, current_user, credentials.credentials)

@@ -22,7 +22,10 @@ def search_dishes(
 ):
     results = []
 
-    allergens = set(allergens or [])
+    allergens = {
+        str(allergen).strip().casefold()
+        for allergen in allergens or []
+    }
 
     for dish in dishes:
 
@@ -54,7 +57,13 @@ def search_dishes(
         if max_price is not None and dish["price"] > max_price:
             continue
 
-        if allergens.intersection(dish["allergens"]):
+        if allergens and not isinstance(dish.get("allergens"), list):
+            continue
+        dish_allergens = {
+            str(allergen).strip().casefold()
+            for allergen in dish.get("allergens") or []
+        }
+        if allergens.intersection(dish_allergens):
             continue
 
         if min_rating is not None and dish["rating"] < min_rating:

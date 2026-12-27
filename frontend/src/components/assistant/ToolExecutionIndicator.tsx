@@ -14,15 +14,19 @@ const toolLabels: Record<string, string> = {
 
 export default function ToolExecutionIndicator({ tools }: { tools: AgentToolCall[] }) {
   if (!tools.length) return null
+  const latestByLabel = new Map<string, AgentToolCall>()
+  for (const tool of tools) {
+    latestByLabel.set(toolLabels[tool.name] || 'Updating your order', tool)
+  }
   return (
     <div className="assistant-tool-list" aria-label="Assistant actions">
-      {tools.map((tool, index) => {
+      {[...latestByLabel.entries()].map(([label, tool]) => {
         const failed = tool.status === 'failed' || tool.status === 'blocked'
         const Icon = failed ? CircleAlert : tool.status === 'completed' ? Check : LoaderCircle
         return (
-          <div className={`assistant-tool ${failed ? 'failed' : 'completed'}`} key={`${tool.name}-${index}`}>
+          <div className={`assistant-tool ${failed ? 'failed' : 'completed'}`} key={label}>
             <span className="assistant-tool-icon"><Icon size={13} /></span>
-            <span>{toolLabels[tool.name] || 'Updating your order'}</span>
+            <span>{label}</span>
             <Wrench size={12} className="assistant-tool-mark" />
           </div>
         )

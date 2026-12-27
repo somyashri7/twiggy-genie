@@ -5,12 +5,13 @@ import DishResults from './DishResults'
 import OrderPreviewCard from './OrderPreviewCard'
 import OrderStatusCard from './OrderStatusCard'
 import RestaurantResults from './RestaurantResults'
-import ToolExecutionIndicator from './ToolExecutionIndicator'
 
 interface Props {
   tools: AgentToolCall[]
   onViewMenu: (restaurant: Restaurant) => void
   onConfirmOrder: (highValueAcknowledged: boolean) => void
+  onShowMoreRestaurants: () => void
+  isLoading?: boolean
   loadingRestaurantId?: string
   confirmingOrder?: boolean
 }
@@ -40,7 +41,12 @@ function restaurantsFrom(value: unknown): Restaurant[] {
       typeof restaurant.cuisine === 'string' &&
       typeof restaurant.city === 'string',
     )
-  })
+  }).slice(0, 3)
+}
+
+function hasMoreRestaurants(value: unknown): boolean {
+  const data = record(value)
+  return data?.has_more === true
 }
 
 function dishesFrom(value: unknown): Dish[] {
@@ -103,19 +109,29 @@ export default function ResponseRenderer({
   tools,
   onViewMenu,
   onConfirmOrder,
+  onShowMoreRestaurants,
+  isLoading = false,
   loadingRestaurantId,
   confirmingOrder = false,
 }: Props) {
   if (!Array.isArray(tools) || tools.length === 0) return null
+  const isDiscovery = tools.some(tool => tool.name === 'search_restaurants' && tool.status === 'completed')
 
   return (
     <div className="assistant-response-renderer">
-      <ToolExecutionIndicator tools={tools} />
       {tools.map((tool, index) => {
         if (tool.status !== 'completed') return null
 
         if (tool.name === 'search_restaurants') {
-          return <RestaurantResults key={`${tool.name}-${index}`} restaurants={restaurantsFrom(tool.result)} onViewMenu={onViewMenu} loadingRestaurantId={loadingRestaurantId} />
+          return <RestaurantResults
+            key={`${tool.name}-${index}`}
+            restaurants={restaurantsFrom(tool.result)}
+            hasMore={hasMoreRestaurants(tool.result)}
+            disabled={isLoading}
+            onShowMore={onShowMoreRestaurants}
+            onViewMenu={onViewMenu}
+            loadingRestaurantId={loadingRestaurantId}
+          />
         }
 
         if (tool.name === 'get_menu') {
@@ -124,7 +140,7 @@ export default function ResponseRenderer({
           return (
             <section className="assistant-menu-results" key={`${tool.name}-${index}`}>
               {restaurantName && <h4>{restaurantName}<span>Menu</span></h4>}
-              <DishResults dishes={dishes} />
+              <DishResults dishes={dishes} initialLimit={isDiscovery ? 2 : dishes.length} />
             </section>
           )
         }

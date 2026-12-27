@@ -2,6 +2,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -35,8 +36,19 @@ def validate_dish_for_user(dish, user):
     if user.diet == "eggetarian" and dish["veg_type"] == "nonveg":
         raise HTTPException(400, "This dish is not suitable for an eggetarian")
 
-    blocked_allergens = set(user.allergens or [])
-    dish_allergens = set(dish.get("allergens") or [])
+    blocked_allergens = {
+        str(allergen).strip().casefold()
+        for allergen in user.allergens or []
+    }
+    if blocked_allergens and not isinstance(dish.get("allergens"), list):
+        raise HTTPException(
+            400,
+            "Allergen information is unavailable for this dish",
+        )
+    dish_allergens = {
+        str(allergen).strip().casefold()
+        for allergen in dish.get("allergens") or []
+    }
     if blocked_allergens.intersection(dish_allergens):
         raise HTTPException(400, "Dish contains an allergen from your profile")
 
@@ -144,7 +156,7 @@ def add_to_cart(
         db.add(cart)
         db.flush()
 
-    items = list(cart.items or [])
+    items = [dict(item) for item in cart.items or []]
     existing = next(
         (item for item in items if item["dish_id"] == data.dish_id),
         None
@@ -252,7 +264,7 @@ def update_cart_item(
         raise HTTPException(404, "Dish not found")
     validate_dish_for_user(dish, user)
 
-    items = list(cart.items or [])
+    items = [dict(entry) for entry in cart.items or []]
     item = next((entry for entry in items if entry["dish_id"] == dish_id), None)
     if not item:
         raise HTTPException(404, "Item not found in cart")
@@ -346,6 +358,12 @@ def place_order(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user)
 ):
+    if not data.customer_confirmed:
+        raise HTTPException(
+            400,
+            "Explicit customer confirmation is required before placing the order",
+        )
+
     confirmation = db.query(OrderConfirmation).filter(
         OrderConfirmation.confirmation_id == data.confirmation_id,
         OrderConfirmation.user_id == user.id
@@ -387,6 +405,24 @@ def place_order(
     if not restaurant or not restaurant["is_open"]:
         raise HTTPException(400, "Restaurant is currently closed")
 
+    consumed_confirmation = db.execute(
+        update(OrderConfirmation)
+        .where(
+            OrderConfirmation.id == confirmation.id,
+            OrderConfirmation.user_id == user.id,
+            OrderConfirmation.used.is_(False),
+            OrderConfirmation.expires_at
+            >= datetime.now(timezone.utc).replace(tzinfo=None),
+        )
+        .values(used=True)
+    )
+    if consumed_confirmation.rowcount != 1:
+        db.rollback()
+        raise HTTPException(
+            400,
+            "Confirmation ID has expired or has already been used",
+        )
+
     order = Order(
         user_id=user.id,
         order_number=f"TWG-{uuid.uuid4().hex[:8].upper()}",
@@ -395,8 +431,6 @@ def place_order(
         total=confirmation.total,
         status="PLACED"
     )
-
-    confirmation.used = True
 
     cart = get_user_cart(db, user.id)
     if cart:
@@ -478,7 +512,9 @@ def cancel_order(
     if not order:
         raise HTTPException(404, "Order not found")
 
-    if order.status != "PLACED":
+    current_status = advance_order_status(order)
+    if current_status != "PLACED":
+        db.commit()
         raise HTTPException(
             400,
             "Only orders with PLACED status can be cancelled"

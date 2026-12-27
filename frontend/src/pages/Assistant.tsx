@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Bot, Send, Trash2, User } from 'lucide-react'
+import { ArrowDown, Bot, RefreshCw, Send, ShoppingBag, Trash2, User } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { agentService } from '../services/agentService'
 import { getErrorMessage } from '../services/api'
@@ -7,11 +7,13 @@ import { useCart } from '../context/CartContext'
 import type { Restaurant } from '../types'
 import CartSummary from '../components/assistant/CartSummary'
 import ResponseRenderer from '../components/assistant/ResponseRenderer'
+import AssistantMarkdown from '../components/assistant/AssistantMarkdown'
 
 interface ChatMessage {
   role: 'user' | 'assistant'
   content: string
   trace?: Array<{ name: string; arguments: Record<string, unknown>; status: string; result?: unknown }>
+  retryText?: string
 }
 
 const greeting: ChatMessage = {
@@ -53,7 +55,10 @@ export default function Assistant() {
   const [loading, setLoading] = useState(false)
   const [confirmingOrder, setConfirmingOrder] = useState(false)
   const [loadingRestaurantId, setLoadingRestaurantId] = useState<string>()
-  const endRef = useRef<HTMLDivElement>(null)
+  const messagesRef = useRef<HTMLDivElement>(null)
+  const messageListRef = useRef<HTMLDivElement>(null)
+  const shouldStickToLatest = useRef(true)
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false)
   const [conversationId, setConversationId] = useState<string>(() => {
     try {
       return sessionStorage.getItem('twiggy_agent_conversation_id') || ''
@@ -61,11 +66,34 @@ export default function Assistant() {
       return ''
     }
   })
-  const { refreshCart } = useCart()
+  const { cart, refreshCart, setIsOpen } = useCart()
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth' })
+    const container = messagesRef.current
+    if (!container) return
+    if (shouldStickToLatest.current) {
+      container.scrollTop = container.scrollHeight
+      setShowJumpToLatest(false)
+    } else {
+      setShowJumpToLatest(true)
+    }
   }, [messages, loading])
+
+  useEffect(() => {
+    const messageList = messageListRef.current
+    const container = messagesRef.current
+    if (!messageList || !container || !('ResizeObserver' in window)) return
+
+    const observer = new ResizeObserver(() => {
+      if (shouldStickToLatest.current) {
+        container.scrollTop = container.scrollHeight
+      } else {
+        setShowJumpToLatest(true)
+      }
+    })
+    observer.observe(messageList)
+    return () => observer.disconnect()
+  }, [])
 
   useEffect(() => {
     try {
@@ -78,6 +106,8 @@ export default function Assistant() {
   const send = async (text = input, isOrderConfirmation = false) => {
     const content = text.trim()
     if (!content || loading) return
+    shouldStickToLatest.current = true
+    setShowJumpToLatest(false)
     setMessages(current => [...current, { role: 'user', content }])
     setInput('')
     setLoading(true)
@@ -101,6 +131,14 @@ export default function Assistant() {
         }
         if (event.type === 'tool') {
           streamedTools = [...(streamedTools || []), event.tool]
+          setMessages(current => {
+            const next = [...current]
+            const assistantIndex = next.findLastIndex(message => message.role === 'assistant')
+            if (assistantIndex >= 0) {
+              next[assistantIndex] = { ...next[assistantIndex], trace: streamedTools }
+            }
+            return next
+          })
         }
       },
     )
@@ -133,10 +171,14 @@ export default function Assistant() {
     } catch (error) {
       const message = getErrorMessage(error)
       toast.error(message)
-      setMessages(current => [...current, {
-        role: 'assistant',
-        content: message,
-      }])
+      setMessages(current => {
+        const next = [...current]
+        const assistantIndex = next.findLastIndex(item => item.role === 'assistant')
+        const failedMessage = { role: 'assistant' as const, content: message, retryText: content }
+        if (assistantIndex >= 0) next[assistantIndex] = failedMessage
+        else next.push(failedMessage)
+        return next
+      })
     } finally {
       setLoading(false)
       setConfirmingOrder(false)
@@ -160,6 +202,8 @@ export default function Assistant() {
   }
 
   const clearConversation = () => {
+    shouldStickToLatest.current = true
+    setShowJumpToLatest(false)
     setMessages([greeting])
     setConversationId('')
     try {
@@ -169,6 +213,27 @@ export default function Assistant() {
       toast.error('Could not clear this browser session’s saved conversation.')
     }
   }
+
+  const handleMessageScroll = () => {
+    const container = messagesRef.current
+    if (!container) return
+    shouldStickToLatest.current =
+      container.scrollHeight - container.scrollTop - container.clientHeight < 96
+    if (shouldStickToLatest.current) setShowJumpToLatest(false)
+  }
+
+  const jumpToLatest = () => {
+    const container = messagesRef.current
+    if (!container) return
+    shouldStickToLatest.current = true
+    setShowJumpToLatest(false)
+    container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' })
+  }
+
+  const showLoadingIndicator = loading && !(
+    messages[messages.length - 1]?.role === 'assistant' &&
+    messages[messages.length - 1]?.content
+  )
 
   return (
     <div className="chat-page">
@@ -184,25 +249,35 @@ export default function Assistant() {
         <button className="clear-chat" onClick={clearConversation}><Trash2 size={16} />Clear conversation</button>
       </aside>
       <section className="chat-panel">
-        <div className="chat-header"><div><span className="status-dot" /><span><strong>Twiggy Genie</strong><small>AI food assistant</small></span></div></div>
-        <div className="chat-messages">
-          {messages.map((message, index) => (
-            <div className={`chat-message ${message.role}`} key={index}>
-              <div className="message-avatar">{message.role === 'assistant' ? <Bot size={18} /> : <User size={18} />}</div>
-              <div className="message-content">
-                {message.content && <p>{message.content}</p>}
-                {message.role === 'assistant' && <ResponseRenderer
-                  tools={message.trace || []}
-                  onViewMenu={viewMenu}
-                  loadingRestaurantId={loadingRestaurantId}
-                  onConfirmOrder={confirmOrder}
-                  confirmingOrder={confirmingOrder}
-                />}
+        <div className="chat-header">
+          <div><span className="status-dot" /><span><strong>Twiggy Genie</strong><small>AI food assistant</small></span></div>
+          <button className="chat-cart-button" onClick={() => setIsOpen(true)} aria-label="Open cart">
+            <ShoppingBag size={17} />Cart{cart.items.length > 0 && <b>{cart.items.reduce((sum, item) => sum + item.quantity, 0)}</b>}
+          </button>
+        </div>
+        <div className="chat-messages" ref={messagesRef} onScroll={handleMessageScroll}>
+          <div className="chat-message-list" ref={messageListRef}>
+            {messages.map((message, index) => (
+              <div className={`chat-message ${message.role}`} key={index}>
+                <div className="message-avatar">{message.role === 'assistant' ? <Bot size={18} /> : <User size={18} />}</div>
+                <div className="message-content">
+                  {message.content && <AssistantMarkdown text={message.content} />}
+                  {message.retryText && <button className="retry-message" onClick={() => void send(message.retryText)}><RefreshCw size={13} />Retry</button>}
+                  {message.role === 'assistant' && <ResponseRenderer
+                    tools={message.trace || []}
+                    onViewMenu={viewMenu}
+                    loadingRestaurantId={loadingRestaurantId}
+                    isLoading={loading}
+                    onShowMoreRestaurants={() => void send('Show more restaurants from my last search.')}
+                    onConfirmOrder={confirmOrder}
+                    confirmingOrder={confirmingOrder}
+                  />}
+                </div>
               </div>
-            </div>
-          ))}
-          {loading && <div className="chat-message assistant"><div className="message-avatar"><Bot size={18} /></div><div className="typing"><span /><span /><span /></div><span className="typing-label">{confirmingOrder ? 'Confirming your order…' : loadingRestaurantId ? 'Opening the restaurant menu…' : 'Finding something delicious…'}</span></div>}
-          <div ref={endRef} />
+            ))}
+            {showLoadingIndicator && <div className="chat-message assistant"><div className="message-avatar"><Bot size={18} /></div><div className="typing"><span /><span /><span /></div><span className="typing-label">{confirmingOrder ? 'Confirming your order...' : loadingRestaurantId ? 'Loading menu...' : 'Finding the best options...'}</span></div>}
+          </div>
+          {showJumpToLatest && <button className="jump-to-latest" onClick={jumpToLatest}><ArrowDown size={15} />Jump to latest</button>}
         </div>
         <form className="chat-input" onSubmit={event => { event.preventDefault(); void send() }}>
           <input value={input} onChange={event => setInput(event.target.value)} placeholder="Ask for a dish, restaurant or order update…" />

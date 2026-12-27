@@ -1,8 +1,9 @@
-import { Flame, Leaf, Minus, Plus, Star, Utensils } from 'lucide-react'
+import { Flame, Leaf, Minus, Plus, Star } from 'lucide-react'
 import { useState } from 'react'
 import toast from 'react-hot-toast'
 import { useCart } from '../../context/CartContext'
 import { getErrorMessage } from '../../services/api'
+import DishImage from '../DishImage'
 import type { Dish } from '../../types'
 
 export default function DishCard({ dish }: { dish: Dish }) {
@@ -37,9 +38,7 @@ export default function DishCard({ dish }: { dish: Dish }) {
   return (
     <article className="assistant-dish-card">
       <div className="assistant-dish-art">
-        {dish.image_url
-          ? <img src={dish.image_url} alt="" loading="lazy" />
-          : <div className="food-art-placeholder dish-placeholder"><Utensils size={25} /><span>Dish preview</span></div>}
+        <DishImage dish={dish} className="assistant-dish-photo" alt={dish.name} />
         <span className={`diet-mark ${dish.veg_type}`}><i />{dish.veg_type === 'nonveg' ? 'Non-veg' : dish.veg_type === 'egg' ? 'Egg' : 'Veg'}</span>
       </div>
       <div className="assistant-dish-info">

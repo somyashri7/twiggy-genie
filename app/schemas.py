@@ -51,6 +51,7 @@ class RemoveFromCartRequest(BaseModel):
 
 class PlaceOrderRequest(BaseModel):
     confirmation_id: str
+    customer_confirmed: bool = False
     high_value_acknowledged: bool = False
 
 

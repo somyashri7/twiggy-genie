@@ -24,7 +24,10 @@ export interface Restaurant {
   is_open: boolean
   price_band: number
   image_url?: string | null
+  distance_km?: number | null
+  distance_reference?: string | null
   delivery_time_minutes?: number | null
+  delivery_time_source?: string | null
 }
 
 export interface Dish {

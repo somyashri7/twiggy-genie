@@ -14,6 +14,7 @@ export const cartService = {
   place: (confirmationId: string, highValueAcknowledged = false) =>
     api.post('/api/orders/place', {
       confirmation_id: confirmationId,
+      customer_confirmed: true,
       high_value_acknowledged: highValueAcknowledged,
     }).then(r => r.data),
 }

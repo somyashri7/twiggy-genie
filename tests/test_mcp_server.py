@@ -5,15 +5,20 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
+from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.fastmcp import FastMCP
 from jose import jwt
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from starlette.testclient import TestClient
 
 import app.database as database
+import app.mcp_client as app_mcp_client
 import mcp_server.server as mcp_server
+from app.config import config as app_config
 from app.auth import ALGORITHM, SECRET_KEY, create_access_token
 from app.database import Base
+from app.mcp_client import MCPClientError, TwiggyMCPClient
 from app.models import Order, User
 from main import app
 
@@ -173,6 +178,13 @@ def test_invalid_and_expired_tokens_get_401_without_oauth_discovery(
         algorithm=ALGORITHM,
     )
 
+    missing = mcp_http_client.post(
+        "/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+    )
+    assert missing.status_code == 401
+    assert "Authentication required" in missing.text
+
     for token in ("not-a-jwt", expired_token):
         response = mcp_http_client.post(
             "/mcp",
@@ -185,6 +197,104 @@ def test_invalid_and_expired_tokens_get_401_without_oauth_discovery(
     assert mcp_http_client.get("/.well-known/oauth-protected-resource/mcp").status_code == 404
     assert mcp_http_client.get("/authorize").status_code == 404
     assert mcp_http_client.post("/register").status_code == 404
+
+
+def test_official_client_handles_repeated_concurrent_and_cancelled_sessions(
+    test_sessions, monkeypatch, caplog
+):
+    user_id, token = create_test_user(test_sessions)
+    server = FastMCP(
+        "Twiggy lifecycle test",
+        token_verifier=mcp_server.TwiggyTokenVerifier(),
+        auth=mcp_server.mcp.settings.auth,
+    )
+    request_started = asyncio.Event()
+
+    @server.tool()
+    def authenticated_user() -> str:
+        access_token = get_access_token()
+        assert access_token is not None
+        return access_token.client_id
+
+    @server.tool()
+    async def wait_for_cancellation() -> str:
+        request_started.set()
+        await asyncio.Event().wait()
+        return "unexpected"
+
+    server_app = server.streamable_http_app()
+    original_async_client = httpx.AsyncClient
+    monkeypatch.setattr(app_config, "mcp_url", "http://127.0.0.1:8001/mcp")
+
+    def asgi_client(*args, **kwargs):
+        return original_async_client(
+            *args,
+            transport=httpx.ASGITransport(app=server_app),
+            base_url="http://127.0.0.1:8001",
+            **kwargs,
+        )
+
+    monkeypatch.setattr(app_mcp_client.httpx, "AsyncClient", asgi_client)
+    caplog.set_level("ERROR", logger="mcp.server.streamable_http")
+
+    async def exercise():
+        async with server_app.router.lifespan_context(server_app):
+            async def round_trip():
+                client = TwiggyMCPClient(token)
+                tools = await client.list_tools()
+                assert {tool["name"] for tool in tools} == {
+                    "authenticated_user",
+                    "wait_for_cancellation",
+                }
+                result = await client.call_tool("authenticated_user", {})
+                assert result.content[0].text == str(user_id)
+
+            await asyncio.gather(*(round_trip() for _ in range(4)))
+
+            client = TwiggyMCPClient(token)
+            pending = asyncio.create_task(
+                client.call_tool("wait_for_cancellation", {})
+            )
+            await asyncio.wait_for(request_started.wait(), timeout=2)
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+            await asyncio.sleep(0)
+
+    asyncio.run(exercise())
+    assert "Error in standalone SSE writer" not in caplog.text
+
+
+def test_mcp_client_reports_connect_failure_and_recovers(test_sessions, monkeypatch):
+    _, token = create_test_user(test_sessions)
+    server = FastMCP("Twiggy recovery test")
+    server_app = server.streamable_http_app()
+    original_async_client = httpx.AsyncClient
+    should_fail = True
+    monkeypatch.setattr(app_config, "mcp_url", "http://127.0.0.1:8001/mcp")
+
+    def recovering_client(*args, **kwargs):
+        nonlocal should_fail
+        if should_fail:
+            should_fail = False
+            raise httpx.ConnectError("All connection attempts failed")
+        return original_async_client(
+            *args,
+            transport=httpx.ASGITransport(app=server_app),
+            base_url="http://127.0.0.1:8001",
+            **kwargs,
+        )
+
+    monkeypatch.setattr(app_mcp_client.httpx, "AsyncClient", recovering_client)
+
+    async def exercise():
+        async with server_app.router.lifespan_context(server_app):
+            client = TwiggyMCPClient(token)
+            with pytest.raises(MCPClientError, match="Cannot connect to the MCP server"):
+                await client.list_tools()
+            assert await client.list_tools() == []
+
+    asyncio.run(exercise())
 
 
 def test_authenticated_discovery_and_commerce_tool_execution_are_user_scoped(
@@ -214,7 +324,7 @@ def test_authenticated_discovery_and_commerce_tool_execution_are_user_scoped(
         json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
     )
     discovered = response_payload(listing)["result"]["tools"]
-    assert {tool["name"] for tool in discovered} == {
+    expected_tools = {
         "search_restaurants",
         "get_menu",
         "add_to_cart",
@@ -224,6 +334,57 @@ def test_authenticated_discovery_and_commerce_tool_execution_are_user_scoped(
         "track_order",
         "cancel_order",
     }
+    assert {tool["name"] for tool in discovered} == expected_tools
+    schemas = {tool["name"]: tool for tool in discovered}
+    for name in expected_tools:
+        assert schemas[name]["inputSchema"]["type"] == "object"
+        assert schemas[name]["outputSchema"]["type"] == "object"
+        assert schemas[name]["outputSchema"]["properties"]
+    assert {"confirmation_id", "customer_confirmed"}.issubset(
+        set(schemas["place_order"]["inputSchema"]["required"])
+    )
+
+    exact_menu = tool_result_data(
+        call_tool(
+            mcp_http_client,
+            headers_a,
+            "get_menu",
+            {"restaurant_id": "R016"},
+            request_id=30,
+        )
+    )
+    assert exact_menu["restaurant"]["name"] == "Spice Kitchen 16"
+    assert len(exact_menu["menu"]) == 25
+    assert all(
+        {"id", "name", "price", "rating", "veg_type"}.issubset(dish)
+        for dish in exact_menu["menu"]
+    )
+
+    dosa_menu = tool_result_data(
+        call_tool(
+            mcp_http_client,
+            headers_a,
+            "get_menu",
+            {"restaurant_id": "R058"},
+            request_id=32,
+        )
+    )
+    assert dosa_menu["restaurant"]["id"] == "R058"
+    assert dosa_menu["restaurant"]["name"] == "Dosa Darbar 58"
+    assert any(
+        dish["name"] == "Chettinad Chicken"
+        and "peanut" not in {allergen.casefold() for allergen in dish["allergens"]}
+        for dish in dosa_menu["menu"]
+    )
+
+    invalid_menu = call_tool(
+        mcp_http_client,
+        headers_a,
+        "get_menu",
+        {"restaurant_id": "R999"},
+        request_id=31,
+    )
+    assert invalid_menu.get("isError") is True
 
     restaurants = tool_result_data(
         call_tool(
@@ -282,12 +443,51 @@ def test_authenticated_discovery_and_commerce_tool_execution_are_user_scoped(
     )
     assert len(cart_a["items"]) == 1
     assert cart_a["items"][0]["quantity"] == 2
-    assert cart_b == {"items": [], "total": 0}
+    assert cart_b["items"] == []
+    assert cart_b["total"] == 0
+    assert cart_b.get("restaurant") is None
+
+    updated_cart = commerce_api_client.put(
+        f"/api/cart/items/{dish['id']}",
+        headers={"Authorization": f"Bearer {token_a}"},
+        json={"quantity": 3},
+    )
+    assert updated_cart.status_code == 200
+    assert tool_result_data(
+        call_tool(mcp_http_client, headers_a, "view_cart", request_id=24)
+    )["items"][0]["quantity"] == 3
+    removed = commerce_api_client.delete(
+        f"/api/cart/items/{dish['id']}",
+        headers={"Authorization": f"Bearer {token_a}"},
+    )
+    assert removed.status_code == 200
+    assert tool_result_data(
+        call_tool(mcp_http_client, headers_a, "view_cart", request_id=25)
+    )["items"] == []
+    call_tool(
+        mcp_http_client,
+        headers_a,
+        "add_to_cart",
+        {"dish_id": dish["id"], "quantity": 2},
+        request_id=26,
+    )
 
     preview = tool_result_data(
         call_tool(mcp_http_client, headers_a, "preview_order", request_id=7)
     )
     confirmation_id = preview["confirmation_id"]
+
+    cross_user_confirmation = call_tool(
+        mcp_http_client,
+        headers_b,
+        "place_order",
+        {
+            "confirmation_id": confirmation_id,
+            "customer_confirmed": True,
+        },
+        request_id=20,
+    )
+    assert cross_user_confirmation.get("isError") is True
 
     blocked = call_tool(
         mcp_http_client,
@@ -315,6 +515,25 @@ def test_authenticated_discovery_and_commerce_tool_execution_are_user_scoped(
         )
     )
     assert placed["status"] == "PLACED"
+    db = test_sessions()
+    first_order = db.query(Order).filter(
+        Order.order_number == placed["order_number"]
+    ).one()
+    first_order.created_at = (
+        datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=30)
+    )
+    db.commit()
+    db.close()
+
+    ineligible_cancel = call_tool(
+        mcp_http_client,
+        headers_a,
+        "cancel_order",
+        {"order_number": placed["order_number"]},
+        request_id=27,
+    )
+    assert ineligible_cancel.get("isError") is True
+
     tracked = tool_result_data(
         call_tool(
             mcp_http_client,
@@ -325,6 +544,26 @@ def test_authenticated_discovery_and_commerce_tool_execution_are_user_scoped(
         )
     )
     assert tracked["order_number"] == placed["order_number"]
+    assert tracked["status"] == "PREPARING"
+
+    cross_user_track = call_tool(
+        mcp_http_client,
+        headers_b,
+        "track_order",
+        {"order_number": placed["order_number"]},
+        request_id=21,
+    )
+    cross_user_cancel = call_tool(
+        mcp_http_client,
+        headers_b,
+        "cancel_order",
+        {"order_number": placed["order_number"]},
+        request_id=22,
+    )
+    assert cross_user_track.get("isError") is True
+    assert cross_user_cancel.get("isError") is True
+    assert placed["order_number"] not in str(tool_result_data(cross_user_track))
+    assert placed["order_number"] not in str(tool_result_data(cross_user_cancel))
 
     invalid_confirmation = call_tool(
         mcp_http_client,
@@ -410,6 +649,16 @@ def test_authenticated_discovery_and_commerce_tool_execution_are_user_scoped(
         )
     )
     assert high_value_placed["status"] == "PLACED"
+    cancelled = tool_result_data(
+        call_tool(
+            mcp_http_client,
+            headers_a,
+            "cancel_order",
+            {"order_number": high_value_placed["order_number"]},
+            request_id=17,
+        )
+    )
+    assert cancelled["status"] == "CANCELLED"
     db = test_sessions()
     assert db.query(Order).filter(Order.user_id == user_a_id).count() == 2
     db.close()

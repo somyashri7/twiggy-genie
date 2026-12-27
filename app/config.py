@@ -16,6 +16,8 @@ class AgentConfig:
     mcp_url = os.getenv("MCP_URL", "http://127.0.0.1:8001/mcp")
     llm_timeout_seconds = float(os.getenv("LLM_TIMEOUT_SECONDS", "60"))
     mcp_timeout_seconds = float(os.getenv("MCP_TIMEOUT_SECONDS", "30"))
+    mcp_connect_timeout_seconds = float(os.getenv("MCP_CONNECT_TIMEOUT_SECONDS", "5"))
+    mcp_sse_read_timeout_seconds = float(os.getenv("MCP_SSE_READ_TIMEOUT_SECONDS", "300"))
 
 
 config = AgentConfig()
