@@ -60,6 +60,7 @@ keys in frontend `VITE_*` variables.
 | `MCP_TIMEOUT_SECONDS` | MCP non-stream request timeout | `30` |
 | `MCP_SSE_READ_TIMEOUT_SECONDS` | MCP session stream read timeout | `300` |
 | `MCP_HOST` / `MCP_PORT` | MCP listener bind address and port | `127.0.0.1` / `8001` |
+| `MCP_STARTUP_TIMEOUT_SECONDS` | Maximum time the production launcher waits for the MCP listener during cold start | `120` |
 | `MCP_ALLOWED_HOSTS` | Optional comma-separated Host allowlist for MCP DNS rebinding protection | unset |
 | `API_URL` | FastAPI base URL called by MCP tools | `http://127.0.0.1:8000` |
 | `ISSUER_URL` | JWT issuer URL used by MCP auth settings | `http://127.0.0.1:8000` |
