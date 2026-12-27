@@ -1,9 +1,11 @@
-from types import SimpleNamespace
-
 import asyncio
 import json
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+
+import httpx
+import pytest
 
 from app import agent_service as agent_service_module
 from fastapi.testclient import TestClient
@@ -12,7 +14,13 @@ from sqlalchemy.orm import sessionmaker
 
 from app.agent_service import (
     AgentService,
+    AgentProviderError,
     _exact_menu_request,
+    _explicit_dish_quantities,
+    _explicit_order_quantity,
+    _parse_retry_after,
+    _provider_cooldown_remaining,
+    _provider_error,
     _rank_restaurants,
     is_explicit_order_confirmation,
 )
@@ -71,6 +79,32 @@ def test_search_enforces_profile_safety():
     assert args["max_price"] == 500
 
 
+@pytest.mark.parametrize(
+    ("veg_type", "compatible"),
+    [
+        ("veg", True),
+        ("egg", True),
+        ("nonveg", False),
+        (None, False),
+        ("", False),
+        ("unknown", False),
+        (123, False),
+    ],
+)
+def test_eggetarian_filter_accepts_only_verified_compatible_types(veg_type, compatible):
+    service = make_service()
+    service.user.diet = "eggetarian"
+    dish = {
+        "id": "TEST",
+        "name": "Test",
+        "veg_type": veg_type,
+        "jain_friendly": False,
+        "allergens": [],
+        "price": 100,
+    }
+    assert service._dish_matches_profile(dish) is compatible
+
+
 def test_search_accepts_explicit_city_food_type_and_budget():
     service = make_service()
     service.user.diet = "nonveg"
@@ -96,6 +130,809 @@ def test_search_accepts_explicit_city_food_type_and_budget():
     assert args["max_price"] == 600
     assert args["search"] == "chicken"
     assert args["veg_type"] == "nonveg"
+
+
+def test_search_uses_explicit_cuisine_eta_and_spice_constraints():
+    service = make_service()
+    conversation = make_conversation()
+    args, error = service._safe_tool_arguments(
+        "search_restaurants",
+        {
+            "city": "Bengaluru",
+            "cuisine": "South Indian",
+            "max_delivery_time": 90,
+            "min_spice_level": 1,
+        },
+        conversation,
+        False,
+        "Find spicy South Indian food that arrives in 30 minutes in Bengaluru.",
+    )
+
+    assert error is None
+    assert args["cuisine"] == "South Indian"
+    assert args["max_delivery_time"] == 30
+    assert args["min_spice_level"] == 3
+
+    args, error = service._safe_tool_arguments(
+        "search_restaurants",
+        {
+            "cuisine": "South Indian",
+            "max_delivery_time": 30,
+            "min_spice_level": 4,
+        },
+        conversation,
+        False,
+        "Find lunch.",
+    )
+    assert error is None
+    assert "cuisine" not in args
+    assert "max_delivery_time" not in args
+    assert "min_spice_level" not in args
+
+    args, error = service._safe_tool_arguments(
+        "search_restaurants",
+        {"city": "Bengaluru"},
+        conversation,
+        False,
+        "Find South Indian food.",
+    )
+    assert error is None
+    assert args["cuisine"] == "South Indian"
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "I don't want spicy food.",
+        "Not spicy, please.",
+        "Not too spicy, please.",
+        "Don't make it spicy.",
+        "Do not make it spicy.",
+        "Without spice.",
+        "Non-spicy please.",
+        "Mild food please.",
+        "Low spice.",
+        "No spice.",
+        "Less spicy.",
+        "Something milder.",
+    ],
+)
+def test_negative_spice_requests_are_not_positive_spice_filters(message):
+    service = make_service()
+    conversation = make_conversation()
+    args, error = service._safe_tool_arguments(
+        "search_restaurants",
+        {"city": "Bengaluru", "min_spice_level": 4},
+        conversation,
+        False,
+        message,
+    )
+    assert error is None
+    assert "min_spice_level" not in args
+
+
+@pytest.mark.parametrize(
+    "message",
+    ["I want very spicy food.", "Find spicy food."],
+)
+def test_positive_spice_requests_use_minimum_spice_level(message):
+    service = make_service()
+    conversation = make_conversation()
+    args, error = service._safe_tool_arguments(
+        "search_restaurants",
+        {"city": "Bengaluru"},
+        conversation,
+        False,
+        message,
+    )
+    assert error is None
+    assert args["min_spice_level"] == 3
+
+
+def test_explicit_order_quantity_is_extracted_without_treating_followups_as_new_orders():
+    assert _explicit_order_quantity(
+        "Order 10 Paneer Biryanis priced at ₹286 from Royal Corner 4."
+    ) == 10
+    assert _explicit_order_quantity("make it two") is None
+    assert _explicit_order_quantity("Don't order 10 dishes.") is None
+    assert _explicit_order_quantity("Add 2 dosas and 3 idlis.") is None
+
+
+def test_explicit_dish_quantities_are_preserved_individually():
+    quantities = _explicit_dish_quantities("Add 2 dosas and 3 idlis.")
+    dosa_ids = {
+        dish["id"] for dish in dish_catalog
+        if "dosa" in dish["name"].casefold()
+    }
+    idli_ids = {
+        dish["id"] for dish in dish_catalog
+        if "idli" in dish["name"].casefold()
+    }
+    assert any(dish_id in dosa_ids and quantity == 2
+               for dish_id, quantity in quantities.items())
+    assert any(dish_id in idli_ids and quantity == 3
+               for dish_id, quantity in quantities.items())
+
+
+def test_explicit_dish_quantities_do_not_cross_contaminate_shared_words():
+    quantities = _explicit_dish_quantities(
+        "Add 2 Hyderabadi Chicken Biryani and 1 Paneer Biryani."
+    )
+    chicken_biryani_ids = {
+        dish["id"] for dish in dish_catalog
+        if dish["name"].casefold().startswith("hyderabadi chicken biryani")
+    }
+    paneer_biryani_ids = {
+        dish["id"] for dish in dish_catalog
+        if dish["name"].casefold().startswith("paneer biryani")
+    }
+    assert chicken_biryani_ids
+    assert paneer_biryani_ids
+    assert all(quantities.get(dish_id) == 2 for dish_id in chicken_biryani_ids)
+    assert all(quantities.get(dish_id) == 1 for dish_id in paneer_biryani_ids)
+    # Unmentioned biryani variants must NOT inherit quantities from the word "biryani".
+    veg_biryani_ids = {
+        dish["id"] for dish in dish_catalog
+        if dish["name"].casefold().startswith("veg dum biryani")
+    }
+    assert veg_biryani_ids
+    assert all(dish_id not in quantities for dish_id in veg_biryani_ids)
+
+
+def test_provider_retry_after_and_402_error_are_safe_and_cool_down(monkeypatch):
+    assert _parse_retry_after("12") == 12
+    assert _parse_retry_after(None) is None
+
+    response = httpx.Response(
+        402,
+        headers={"Retry-After": "9"},
+        json={"error": {"code": "in_flight_budget_exhausted", "message": "private provider detail"}},
+        request=httpx.Request("POST", "https://provider.invalid/chat/completions"),
+    )
+
+    class FakeAsyncClient:
+        requests = 0
+
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def post(self, *_args, **_kwargs):
+            type(self).requests += 1
+            return response
+
+    service = make_service()
+    conversation = make_conversation({
+        "cart": {"items": [{"dish_id": "D1", "quantity": 1}], "total": 100},
+        "pending_confirmation": "pending-preview",
+        "requires_extra_confirmation": True,
+    })
+    conversation.messages = [{"role": "user", "content": "Previous request"}]
+    service.db = SimpleNamespace(commit=lambda: None)
+    service._conversation = lambda _conversation_id: conversation
+    service.mcp = SimpleNamespace(list_tools=AsyncMock(return_value=[]))
+    monkeypatch.setattr(agent_service_module.config, "llm_api_key", "test-key")
+    monkeypatch.setattr(agent_service_module, "_provider_cooldown_until", 0.0)
+    monkeypatch.setattr(agent_service_module.httpx, "AsyncClient", FakeAsyncClient)
+
+    with pytest.raises(AgentProviderError) as raised:
+        asyncio.run(service.chat(None, "Find dinner", False))
+
+    error = raised.value
+    assert error.retry_after_seconds == 9
+    assert error.retry_allowed is True
+    assert error.conversation_id == conversation.conversation_id
+    assert "temporarily at capacity" in str(error)
+    assert "private provider detail" not in str(error)
+    assert _provider_cooldown_remaining() >= 8
+    assert conversation.messages == [{"role": "user", "content": "Previous request"}]
+    assert conversation.state["cart"]["total"] == 100
+    assert conversation.state["pending_confirmation"] == "pending-preview"
+    assert conversation.state["requires_extra_confirmation"] is True
+    with pytest.raises(AgentProviderError) as cooldown_error:
+        asyncio.run(service.chat(conversation.conversation_id, "Find dinner", False))
+    assert cooldown_error.value.retry_after_seconds > 0
+    assert FakeAsyncClient.requests == 1
+    service.mcp.list_tools.assert_awaited_once()
+
+
+@pytest.mark.parametrize("status_code", [429, 503])
+def test_transient_provider_errors_respect_retry_after(monkeypatch, status_code):
+    response = httpx.Response(
+        status_code,
+        headers={"Retry-After": "11"},
+        json={"error": {"message": "temporary failure"}},
+        request=httpx.Request("POST", "https://provider.invalid/chat/completions"),
+    )
+    monkeypatch.setattr(agent_service_module, "_provider_cooldown_until", 0.0)
+
+    error = _provider_error(response, "conversation-1", True)
+
+    assert error.retry_after_seconds == 11
+    assert error.retry_allowed is True
+    assert _provider_cooldown_remaining() >= 10
+    assert "temporary failure" not in str(error)
+
+
+def test_budget_error_uses_retry_after_from_provider_metadata(monkeypatch):
+    response = httpx.Response(
+        402,
+        json={
+            "error": {
+                "code": "in_flight_budget_exhausted",
+                "metadata": {"headers": {"Retry-After": "120"}},
+            },
+        },
+        request=httpx.Request("POST", "https://provider.invalid/chat/completions"),
+    )
+    monkeypatch.setattr(agent_service_module, "_provider_cooldown_until", 0.0)
+
+    error = _provider_error(response, "conversation-1", True)
+
+    assert error.retry_after_seconds == 120
+    assert _provider_cooldown_remaining() >= 119
+
+
+def test_non_transient_provider_error_does_not_offer_retry(monkeypatch):
+    response = httpx.Response(
+        402,
+        json={"error": {"code": "payment_required"}},
+        request=httpx.Request("POST", "https://provider.invalid/chat/completions"),
+    )
+    monkeypatch.setattr(agent_service_module, "_provider_cooldown_until", 0.0)
+
+    error = _provider_error(response, "conversation-1", True)
+
+    assert error.retry_after_seconds == 0
+    assert error.retry_allowed is False
+    assert "preserved" in str(error)
+    assert "payment_required" not in str(error)
+
+
+def test_provider_error_after_uncertain_cart_mutation_disables_retry(monkeypatch):
+    dish = next(
+        item for item in dish_catalog
+        if item["veg_type"] == "veg"
+        and "peanut" not in {
+            str(allergen).casefold()
+            for allergen in item.get("allergens", [])
+        }
+        and item["price"] <= 500
+    )
+    service = make_service()
+    service.user.allergens = ["peanut"]
+    conversation = make_conversation({
+        "selected_dishes": [dish],
+        "cart": {"items": [], "total": 0},
+        "pending_confirmation": None,
+        "requires_extra_confirmation": False,
+    })
+    service.db = SimpleNamespace(commit=lambda: None)
+    service._conversation = lambda _conversation_id: conversation
+    service.mcp = SimpleNamespace(
+        list_tools=AsyncMock(return_value=[]),
+        call_tool=AsyncMock(side_effect=[
+            agent_service_module.MCPClientError("response timed out"),
+            SimpleNamespace(isError=False, structuredContent={
+                "items": [],
+                "total": 0,
+            }),
+        ]),
+    )
+    tool_response = httpx.Response(
+        200,
+        json={"choices": [{
+            "message": {
+                "tool_calls": [{
+                    "id": "add-call",
+                    "function": {
+                        "name": "add_to_cart",
+                        "arguments": json.dumps({
+                            "dish_id": dish["id"],
+                            "quantity": 1,
+                        }),
+                    },
+                }],
+            },
+        }]},
+        request=httpx.Request("POST", "https://provider.invalid/chat/completions"),
+    )
+    provider_error = httpx.Response(
+        503,
+        json={"error": {"message": "temporary failure"}},
+        request=httpx.Request("POST", "https://provider.invalid/chat/completions"),
+    )
+
+    class FakeAsyncClient:
+        responses = [tool_response, provider_error]
+
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def post(self, *_args, **_kwargs):
+            return type(self).responses.pop(0)
+
+    monkeypatch.setattr(agent_service_module.config, "llm_api_key", "test-key")
+    monkeypatch.setattr(agent_service_module, "_provider_cooldown_until", 0.0)
+    monkeypatch.setattr(agent_service_module.httpx, "AsyncClient", FakeAsyncClient)
+
+    with pytest.raises(AgentProviderError) as raised:
+        asyncio.run(service.chat(
+            None,
+            f"Add {dish['name']} to my cart",
+            False,
+        ))
+
+    assert raised.value.retry_allowed is False
+    assert "retry is disabled" in str(raised.value)
+    assert [call.args[0] for call in service.mcp.call_tool.await_args_list] == [
+        "add_to_cart",
+        "view_cart",
+    ]
+
+
+def test_cart_request_works_during_provider_cooldown_and_preserves_confirmation(monkeypatch):
+    service = make_service()
+    cart = {
+        "items": [{
+            "dish_id": "D1",
+            "name": "Masala Dosa",
+            "price": 120,
+            "quantity": 2,
+            "subtotal": 240,
+        }],
+        "total": 240,
+    }
+    conversation = make_conversation({
+        "cart": {"items": [], "total": 0},
+        "pending_confirmation": "current-preview",
+        "requires_extra_confirmation": True,
+    })
+    service.db = SimpleNamespace(commit=lambda: None)
+    service._conversation = lambda _conversation_id: conversation
+    service.mcp = SimpleNamespace(
+        list_tools=AsyncMock(side_effect=AssertionError("must not call the LLM path")),
+        call_tool=AsyncMock(return_value=SimpleNamespace(
+            isError=False,
+            structuredContent=cart,
+        )),
+    )
+    monkeypatch.setattr(agent_service_module.config, "llm_api_key", None)
+    monkeypatch.setattr(
+        agent_service_module,
+        "_provider_cooldown_until",
+        time.monotonic() + 60,
+    )
+
+    response = asyncio.run(service.chat(None, "Show my cart again", False))
+
+    service.mcp.call_tool.assert_awaited_once_with("view_cart", {})
+    assert response["cart"] == cart
+    assert "2 × Masala Dosa" in response["reply"]
+    assert "₹120 each" in response["reply"]
+    assert "₹240" in response["reply"]
+    assert response["tool_calls"][0]["name"] == "view_cart"
+    assert conversation.state["pending_confirmation"] == "current-preview"
+    assert conversation.state["requires_extra_confirmation"] is True
+
+
+def test_empty_cart_is_reported_without_provider_access(monkeypatch):
+    service = make_service()
+    conversation = make_conversation()
+    service.db = SimpleNamespace(commit=lambda: None)
+    service._conversation = lambda _conversation_id: conversation
+    service.mcp = SimpleNamespace(
+        list_tools=AsyncMock(side_effect=AssertionError("must not call the LLM path")),
+        call_tool=AsyncMock(return_value=SimpleNamespace(
+            isError=False,
+            structuredContent={"items": [], "total": 0},
+        )),
+    )
+    monkeypatch.setattr(agent_service_module.config, "llm_api_key", None)
+
+    response = asyncio.run(service.chat(None, "Show my cart", False))
+
+    assert response["cart"] == {"items": [], "total": 0}
+    assert response["reply"] == "Your cart is empty."
+    assert response["tool_calls"][0]["status"] == "completed"
+
+
+def test_cancel_request_with_no_orders_is_clear_and_provider_independent(monkeypatch):
+    class EmptyQuery:
+        def filter(self, *_args):
+            return self
+
+        def order_by(self, *_args):
+            return self
+
+        def all(self):
+            return []
+
+    service = make_service()
+    conversation = make_conversation()
+    service.db = SimpleNamespace(
+        query=lambda _model: EmptyQuery(),
+        commit=lambda: None,
+    )
+    service._conversation = lambda _conversation_id: conversation
+    service.mcp = SimpleNamespace(
+        list_tools=AsyncMock(side_effect=AssertionError("must not call the LLM path")),
+        call_tool=AsyncMock(),
+    )
+    monkeypatch.setattr(agent_service_module.config, "llm_api_key", None)
+
+    response = asyncio.run(service.chat(None, "Cancel my order", False))
+
+    assert "don't see any orders" in response["reply"].casefold()
+    assert response["tool_calls"] == []
+    service.mcp.call_tool.assert_not_awaited()
+
+
+def test_cancel_request_does_not_cancel_an_ineligible_order(monkeypatch):
+    order = SimpleNamespace(order_number="TG-1234", id=1, created_at=None)
+
+    class Query:
+        def filter(self, *_args):
+            return self
+
+        def order_by(self, *_args):
+            return self
+
+        def all(self):
+            return [order]
+
+    service = make_service()
+    conversation = make_conversation()
+    service.db = SimpleNamespace(
+        query=lambda _model: Query(),
+        commit=lambda: None,
+    )
+    service._conversation = lambda _conversation_id: conversation
+    service.mcp = SimpleNamespace(
+        list_tools=AsyncMock(side_effect=AssertionError("must not call the LLM path")),
+        call_tool=AsyncMock(return_value=SimpleNamespace(
+            isError=False,
+            structuredContent={"order_number": "TG-1234", "status": "DELIVERED"},
+        )),
+    )
+    monkeypatch.setattr(agent_service_module.config, "llm_api_key", None)
+
+    response = asyncio.run(service.chat(None, "Cancel my order", False))
+
+    assert "still eligible for cancellation" in response["reply"]
+    service.mcp.call_tool.assert_awaited_once_with(
+        "track_order",
+        {"order_number": "TG-1234"},
+    )
+    assert "cancel_order" not in [call.args[0] for call in service.mcp.call_tool.await_args_list]
+
+
+@pytest.mark.parametrize(
+    "cancel_result",
+    [
+        SimpleNamespace(
+            isError=False,
+            structuredContent={
+                "message": "Cancellation failed",
+                "order_number": "TG-1234",
+                "status": "PLACED",
+            },
+        ),
+        SimpleNamespace(
+            isError=False,
+            structuredContent={
+                "message": "Order cannot be cancelled",
+                "order_number": "TG-1234",
+                "status": "CANCELLED",
+            },
+        ),
+        SimpleNamespace(
+            isError=False,
+            structuredContent="unexpected string response",
+        ),
+        SimpleNamespace(
+            isError=False,
+            structuredContent={"unexpected": "response"},
+        ),
+        SimpleNamespace(isError=True, structuredContent={"detail": "Cancel failed"}),
+    ],
+)
+def test_cancel_request_requires_explicit_success_result(monkeypatch, cancel_result):
+    order = SimpleNamespace(order_number="TG-1234", id=1, created_at=None)
+
+    class Query:
+        def filter(self, *_args):
+            return self
+
+        def order_by(self, *_args):
+            return self
+
+        def all(self):
+            return [order]
+
+    service = make_service()
+    conversation = make_conversation()
+    service.db = SimpleNamespace(query=lambda _model: Query(), commit=lambda: None)
+    service._conversation = lambda _conversation_id: conversation
+    service.mcp = SimpleNamespace(call_tool=AsyncMock(side_effect=[
+        SimpleNamespace(
+            isError=False,
+            structuredContent={
+                "order_number": "TG-1234",
+                "status": "PLACED",
+            },
+        ),
+        cancel_result,
+    ]))
+
+    response = asyncio.run(service.chat(None, "Cancel my order", False))
+
+    assert "couldn't cancel" in response["reply"].casefold()
+    assert [call.args[0] for call in service.mcp.call_tool.await_args_list][-1] == "cancel_order"
+
+
+def test_cancel_request_reports_success_only_for_cancelled_result():
+    order = SimpleNamespace(order_number="TG-1234", id=1, created_at=None)
+
+    class Query:
+        def filter(self, *_args):
+            return self
+
+        def order_by(self, *_args):
+            return self
+
+        def all(self):
+            return [order]
+
+    service = make_service()
+    conversation = make_conversation()
+    service.db = SimpleNamespace(query=lambda _model: Query(), commit=lambda: None)
+    service._conversation = lambda _conversation_id: conversation
+    service.mcp = SimpleNamespace(call_tool=AsyncMock(side_effect=[
+        SimpleNamespace(
+            isError=False,
+            structuredContent={
+                "order_number": "TG-1234",
+                "status": "PLACED",
+            },
+        ),
+        SimpleNamespace(
+            isError=False,
+            structuredContent={
+                "message": "Order cancelled",
+                "order_number": "TG-1234",
+                "status": "CANCELLED",
+            },
+        ),
+    ]))
+
+    response = asyncio.run(service.chat(None, "Cancel my order", False))
+
+    assert "was cancelled" in response["reply"].casefold()
+
+
+def test_less_spicy_request_returns_safe_lower_spice_menu_without_cart_change(monkeypatch):
+    by_restaurant = {}
+    for dish in dish_catalog:
+        by_restaurant.setdefault(dish["restaurant_id"], []).append(dish)
+    target = next(
+        dish
+        for dish in dish_catalog
+        if dish["veg_type"] == "veg"
+        and isinstance(dish["allergens"], list)
+        and "peanut" not in dish["allergens"]
+        and dish["price"] <= 500
+        and dish["spice_level"] > 0
+        and next(
+            (
+                restaurant for restaurant in restaurant_catalog
+                if restaurant["id"] == dish["restaurant_id"]
+                and restaurant["is_open"]
+            ),
+            None,
+        )
+        and any(
+            alternative["spice_level"] < dish["spice_level"]
+            and alternative["veg_type"] == "veg"
+            and isinstance(alternative["allergens"], list)
+            and "peanut" not in alternative["allergens"]
+            and alternative["price"] <= 500
+            for alternative in by_restaurant.get(dish["restaurant_id"], [])
+        )
+    )
+    restaurant = next(
+        item for item in restaurant_catalog
+        if item["id"] == target["restaurant_id"]
+    )
+    original_cart = {"items": [], "total": 0}
+    conversation = make_conversation({
+        "selected_restaurant": restaurant["id"],
+        "selected_dishes": [target],
+        "cart": original_cart,
+        "pending_confirmation": "pending-preview",
+        "requires_extra_confirmation": False,
+    })
+    service = make_service()
+    service.user.allergens = ["peanut"]
+    service.user.budget = 500
+    service.db = SimpleNamespace(commit=lambda: None)
+    service._conversation = lambda _conversation_id: conversation
+    service.mcp = SimpleNamespace(
+        list_tools=AsyncMock(side_effect=AssertionError("must not call the LLM path")),
+        call_tool=AsyncMock(side_effect=[
+            SimpleNamespace(isError=False, structuredContent=original_cart),
+            SimpleNamespace(isError=False, structuredContent={
+                "restaurant": restaurant,
+                "menu": by_restaurant[restaurant["id"]],
+            }),
+        ]),
+    )
+    monkeypatch.setattr(agent_service_module.config, "llm_api_key", None)
+
+    response = asyncio.run(
+        service.chat(None, "I want something less spicy", False)
+    )
+
+    menu_call = response["tool_calls"][-1]
+    alternatives = menu_call["result"]["menu"]
+    assert menu_call["name"] == "get_menu"
+    assert alternatives
+    assert all(item["spice_level"] < target["spice_level"] for item in alternatives)
+    assert all(item["veg_type"] == "veg" for item in alternatives)
+    assert all(isinstance(item["allergens"], list) for item in alternatives)
+    assert all("peanut" not in item["allergens"] for item in alternatives)
+    assert all(item["id"] != target["id"] for item in alternatives)
+    assert "haven't changed your cart" in response["reply"]
+    assert response["cart"] == original_cart
+    assert conversation.state["pending_confirmation"] == "pending-preview"
+    assert [call.args[0] for call in service.mcp.call_tool.await_args_list] == [
+        "view_cart",
+        "get_menu",
+    ]
+
+
+def test_chat_uses_requested_quantity_and_previews_without_placing_high_value_order(
+    monkeypatch,
+):
+    dish = next(item for item in dish_catalog if item["id"] == "D0079")
+    service = make_service()
+    service.user.city = "Hyderabad"
+    service.user.diet = "veg"
+    service.user.allergens = []
+    service.user.budget = 3000
+    conversation = make_conversation({
+        "selected_restaurant": "R004",
+        "selected_restaurant_name": "Royal Corner 4",
+        "selected_dishes": [dish],
+        "cart": {"items": [], "total": 0},
+        "pending_confirmation": None,
+        "requires_extra_confirmation": False,
+    })
+    service.db = SimpleNamespace(commit=lambda: None)
+    service._conversation = lambda _conversation_id: conversation
+
+    cart = {
+        "items": [{
+            "dish_id": "D0079",
+            "name": "Paneer Biryani",
+            "price": 286,
+            "quantity": 10,
+            "subtotal": 2860,
+        }],
+        "total": 2860,
+        "restaurant": {"id": "R004", "name": "Royal Corner 4"},
+    }
+    preview = {
+        "confirmation_id": "preview-confirmation",
+        "restaurant": "Royal Corner 4",
+        "items": cart["items"],
+        "total": 2860,
+        "requires_extra_confirmation": True,
+    }
+    mcp = SimpleNamespace(
+        list_tools=AsyncMock(return_value=[]),
+        call_tool=AsyncMock(side_effect=[
+            SimpleNamespace(
+                isError=False,
+                structuredContent={"message": "Added Paneer Biryani"},
+            ),
+            SimpleNamespace(isError=False, structuredContent=cart),
+            SimpleNamespace(isError=False, structuredContent=preview),
+        ]),
+    )
+    service.mcp = mcp
+
+    tool_response = {
+        "choices": [{
+            "message": {
+                "content": None,
+                "tool_calls": [{
+                    "id": "add-call",
+                    "function": {
+                        "name": "add_to_cart",
+                        "arguments": json.dumps({
+                            "dish_id": "D0079",
+                            "quantity": 1,
+                        }),
+                    },
+                }, {
+                    "id": "preview-call",
+                    "function": {
+                        "name": "preview_order",
+                        "arguments": "{}",
+                    },
+                }],
+            },
+        }],
+    }
+    final_response = {
+        "choices": [{
+            "message": {
+                "content": (
+                    "The total is ₹2,860. Please explicitly confirm this "
+                    "high-value order above ₹2,000 before I place it."
+                ),
+            },
+        }],
+    }
+    llm_responses = [tool_response, final_response]
+
+    class FakeResponse:
+        def __init__(self, payload):
+            self.payload = payload
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self.payload
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            self.responses = llm_responses
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def post(self, *_args, **_kwargs):
+            return FakeResponse(self.responses.pop(0))
+
+    monkeypatch.setattr(agent_service_module.config, "llm_api_key", "test-key")
+    monkeypatch.setattr(agent_service_module.httpx, "AsyncClient", FakeAsyncClient)
+
+    response = asyncio.run(service.chat(
+        None,
+        "Order 10 Paneer Biryanis priced at ₹286 from Royal Corner 4 for the office.",
+        False,
+    ))
+
+    assert [call.args[0] for call in mcp.call_tool.await_args_list] == [
+        "add_to_cart",
+        "view_cart",
+        "preview_order",
+    ]
+    assert mcp.call_tool.await_args_list[0].args[1] == {
+        "dish_id": "D0079",
+        "quantity": 10,
+    }
+    assert response["requires_confirmation"] is True
+    assert response["tool_calls"][-1]["result"]["total"] == 2860
+    assert "confirm" in response["reply"].casefold()
+    assert conversation.state["pending_confirmation"] == "preview-confirmation"
 
 
 def test_exact_menu_request_extracts_id_and_name():

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { Check, Package, Truck, Utensils } from 'lucide-react'
 import { useParams } from 'react-router-dom'
 import toast from 'react-hot-toast'
@@ -12,16 +12,29 @@ export default function OrderDetails() {
   const [order, setOrder] = useState<Order | null>(null)
   const [loading, setLoading] = useState(true)
 
-  const load = async () => {
+  const load = useCallback(async () => {
     if (!orderNumber) return
     try {
       setOrder(await orderService.track(orderNumber))
     } finally {
       setLoading(false)
     }
-  }
+  }, [orderNumber])
 
-  useEffect(() => { void load() }, [orderNumber])
+  useEffect(() => {
+    if (!orderNumber) return
+    let active = true
+    orderService.track(orderNumber)
+      .then(data => {
+        if (active) setOrder(data)
+      })
+      .finally(() => {
+        if (active) setLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [orderNumber])
 
   const cancel = async () => {
     if (!orderNumber) return

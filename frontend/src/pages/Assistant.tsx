@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import { ArrowDown, Bot, RefreshCw, Send, ShoppingBag, Trash2, User } from 'lucide-react'
 import toast from 'react-hot-toast'
-import { agentService } from '../services/agentService'
+import { AgentRequestError, agentService } from '../services/agentService'
 import { getErrorMessage } from '../services/api'
-import { useCart } from '../context/CartContext'
+import { useCart } from '../context/useCart'
 import type { Restaurant } from '../types'
 import CartSummary from '../components/assistant/CartSummary'
 import ResponseRenderer from '../components/assistant/ResponseRenderer'
@@ -14,6 +14,7 @@ interface ChatMessage {
   content: string
   trace?: Array<{ name: string; arguments: Record<string, unknown>; status: string; result?: unknown }>
   retryText?: string
+  retryAt?: number
 }
 
 const greeting: ChatMessage = {
@@ -31,6 +32,9 @@ function readSavedMessages(): ChatMessage[] {
       if (!item || typeof item !== 'object') return []
       const saved = item as Partial<ChatMessage>
       if ((saved.role !== 'user' && saved.role !== 'assistant') || typeof saved.content !== 'string') return []
+      const hasProviderError = /(?:LLM provider returned an error|in_flight_budget_exhausted|OpenRouter.{0,40}\b(?:402|429|503)\b)/i.test(
+        saved.content,
+      )
       const trace = Array.isArray(saved.trace)
         ? saved.trace.filter(tool => Boolean(
           tool &&
@@ -41,7 +45,15 @@ function readSavedMessages(): ChatMessage[] {
           !Array.isArray(tool.arguments),
         ))
         : undefined
-      return [{ role: saved.role, content: saved.content, trace }]
+      return [{
+        role: saved.role,
+        content: hasProviderError
+          ? 'This earlier AI request could not be completed. Your conversation is preserved; you can still ask Twiggy to show your cart.'
+          : saved.content,
+        trace,
+        retryText: !hasProviderError && typeof saved.retryText === 'string' ? saved.retryText : undefined,
+        retryAt: !hasProviderError && typeof saved.retryAt === 'number' ? saved.retryAt : undefined,
+      }]
     })
     return valid.length ? valid : [greeting]
   } catch {
@@ -59,6 +71,7 @@ export default function Assistant() {
   const messageListRef = useRef<HTMLDivElement>(null)
   const shouldStickToLatest = useRef(true)
   const [showJumpToLatest, setShowJumpToLatest] = useState(false)
+  const [retryClock, setRetryClock] = useState(0)
   const [conversationId, setConversationId] = useState<string>(() => {
     try {
       return sessionStorage.getItem('twiggy_agent_conversation_id') || ''
@@ -103,12 +116,38 @@ export default function Assistant() {
     }
   }, [messages])
 
-  const send = async (text = input, isOrderConfirmation = false) => {
+  useEffect(() => {
+    const initializeClock = window.setTimeout(() => setRetryClock(Date.now()), 0)
+    if (!messages.some(message => message.retryAt && message.retryAt > Date.now())) {
+      return () => window.clearTimeout(initializeClock)
+    }
+    const timer = window.setInterval(() => {
+      const now = Date.now()
+      setRetryClock(now)
+      if (!messages.some(message => message.retryAt && message.retryAt > now)) {
+        window.clearInterval(timer)
+      }
+    }, 1000)
+    return () => {
+      window.clearTimeout(initializeClock)
+      window.clearInterval(timer)
+    }
+  }, [messages])
+
+  const send = async (
+    text = input,
+    isOrderConfirmation = false,
+    retrying = false,
+    retryAt?: number,
+  ) => {
     const content = text.trim()
     if (!content || loading) return
+    if (retrying && retryAt && Date.now() < retryAt) return
     shouldStickToLatest.current = true
     setShowJumpToLatest(false)
-    setMessages(current => [...current, { role: 'user', content }])
+    if (!retrying) {
+      setMessages(current => [...current, { role: 'user', content }])
+    }
     setInput('')
     setLoading(true)
     setConfirmingOrder(isOrderConfirmation)
@@ -141,6 +180,7 @@ export default function Assistant() {
           })
         }
       },
+      retrying,
     )
       setConversationId(response.conversation_id)
       try {
@@ -171,10 +211,39 @@ export default function Assistant() {
     } catch (error) {
       const message = getErrorMessage(error)
       toast.error(message)
+      const providerError = error instanceof AgentRequestError ? error : undefined
+      if (providerError?.conversationId) {
+        setConversationId(providerError.conversationId)
+        try {
+          sessionStorage.setItem(
+            'twiggy_agent_conversation_id',
+            providerError.conversationId,
+          )
+        } catch {
+          toast.error('Conversation continuity is unavailable in this browser session.')
+        }
+      }
+      if (providerError?.retryAllowed === false) {
+        try {
+          await refreshCart()
+        } catch {
+          toast.error('Please check your cart before repeating that request.')
+        }
+      }
+      const retryAllowed = providerError?.retryAllowed === true
+      const retryAt = providerError?.retryAfterSeconds
+        ? Date.now() + providerError.retryAfterSeconds * 1000
+        : undefined
+      setRetryClock(Date.now())
       setMessages(current => {
         const next = [...current]
         const assistantIndex = next.findLastIndex(item => item.role === 'assistant')
-        const failedMessage = { role: 'assistant' as const, content: message, retryText: content }
+        const failedMessage = {
+          role: 'assistant' as const,
+          content: message,
+          retryText: retryAllowed ? content : undefined,
+          retryAt,
+        }
         if (assistantIndex >= 0) next[assistantIndex] = failedMessage
         else next.push(failedMessage)
         return next
@@ -262,7 +331,18 @@ export default function Assistant() {
                 <div className="message-avatar">{message.role === 'assistant' ? <Bot size={18} /> : <User size={18} />}</div>
                 <div className="message-content">
                   {message.content && <AssistantMarkdown text={message.content} />}
-                  {message.retryText && <button className="retry-message" onClick={() => void send(message.retryText)}><RefreshCw size={13} />Retry</button>}
+                  {message.retryText && (() => {
+                    const seconds = message.retryAt
+                      ? Math.max(0, Math.ceil((message.retryAt - retryClock) / 1000))
+                      : 0
+                    return <button
+                      className="retry-message"
+                      disabled={loading || seconds > 0}
+                      onClick={() => void send(message.retryText, false, true, message.retryAt)}
+                    >
+                      <RefreshCw size={13} />{seconds > 0 ? `Retry in ${seconds}s` : 'Retry'}
+                    </button>
+                  })()}
                   {message.role === 'assistant' && <ResponseRenderer
                     tools={message.trace || []}
                     onViewMenu={viewMenu}

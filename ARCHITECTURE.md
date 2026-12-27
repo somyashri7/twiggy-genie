@@ -162,9 +162,17 @@ name results in an honest clarification rather than a fabricated order.
 ## Deployment
 
 Local defaults use ports 8000 (FastAPI), 8001 (MCP), and 5173 (Vite). The MCP
-listener is configurable with `MCP_HOST`/`MCP_PORT`; service URLs are
-configurable with `API_URL`, `ISSUER_URL`, `MCP_URL`, and `VITE_API_URL`.
-For a public deployment, use a reachable MCP listener, HTTPS ingress, managed
-secrets, persistent SQLite storage (or a separately designed durable database),
-and ensure both services can read the same data files and database. No
-deployment manifest or public endpoint has been verified in this repository.
+listener is configurable with `MCP_HOST`, `MCP_PORT`, and `MCP_ALLOWED_HOSTS`;
+service URLs are configurable with `API_URL`, `ISSUER_URL`, `MCP_URL`, and
+`VITE_API_URL`. Database persistence is configurable via `DATABASE_URL`
+(defaulting to `sqlite:///./twiggy.db`, with PostgreSQL supported for durable
+cloud storage). Browser origins are controlled via `CORS_ORIGINS`, and the
+unauthenticated `/api/eval/token` endpoint is automatically disabled when
+`ENVIRONMENT=production` (unless `ENABLE_EVAL_ENDPOINT=true`).
+
+Production manifests (`Dockerfile`, `scripts/start_production.py`,
+`render.yaml`, `frontend/vercel.json`) target free-tier hosting: a Render Free
+Docker Web Service co-locating FastAPI and FastMCP, a Neon Free PostgreSQL
+database (no 30-day expiry), and a Render Static Site or Vercel Hobby frontend.
+No live public deployment has been verified yet because hosting account
+authentication is required.

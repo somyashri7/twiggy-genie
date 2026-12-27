@@ -343,6 +343,11 @@ def test_authenticated_discovery_and_commerce_tool_execution_are_user_scoped(
     assert {"confirmation_id", "customer_confirmed"}.issubset(
         set(schemas["place_order"]["inputSchema"]["required"])
     )
+    assert {
+        "cuisine",
+        "max_delivery_time",
+        "min_spice_level",
+    }.issubset(set(schemas["search_restaurants"]["inputSchema"]["properties"]))
 
     exact_menu = tool_result_data(
         call_tool(
@@ -396,6 +401,46 @@ def test_authenticated_discovery_and_commerce_tool_execution_are_user_scoped(
         )
     )
     assert restaurants["restaurants"]
+
+    filtered_search_args = {
+        "city": "Bengaluru",
+        "diet": "veg",
+        "max_price": 500,
+        "cuisine": "South Indian",
+        "max_delivery_time": 240,
+        "min_spice_level": 3,
+    }
+    filtered_restaurants = tool_result_data(
+        call_tool(
+            mcp_http_client,
+            headers_a,
+            "search_restaurants",
+            filtered_search_args,
+            request_id=34,
+        )
+    )
+    direct_filtered_restaurants = commerce_api_client.get(
+        "/restaurants/search",
+        params=filtered_search_args,
+    ).json()
+    assert filtered_restaurants == direct_filtered_restaurants
+    assert filtered_restaurants["restaurants"]
+    assert all(
+        "South Indian" in restaurant["cuisine"]
+        for restaurant in filtered_restaurants["restaurants"]
+    )
+
+    no_quick_matches = tool_result_data(
+        call_tool(
+            mcp_http_client,
+            headers_a,
+            "search_restaurants",
+            {**filtered_search_args, "max_delivery_time": 1},
+            request_id=35,
+        )
+    )
+    assert no_quick_matches["restaurants"] == []
+
     restaurant_id = restaurants["restaurants"][0]["id"]
 
     dish = None

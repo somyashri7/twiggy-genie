@@ -1,6 +1,11 @@
 import json
+import math
 import re
+import time
 import uuid
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from threading import Lock
 from typing import Any
 
 import httpx
@@ -11,6 +16,7 @@ from app.config import config
 from app.mcp_client import MCPClientError, TwiggyMCPClient
 from app.models import AgentConversation, Order, User
 from app.restaurant_service import (
+    SPICY_MIN_LEVEL,
     dishes as dish_catalog,
     restaurants as restaurant_catalog,
     search_dishes,
@@ -19,6 +25,156 @@ from app.restaurant_service import (
 
 class AgentServiceError(RuntimeError):
     pass
+
+
+class AgentProviderError(AgentServiceError):
+    def __init__(
+        self,
+        message: str,
+        retry_after_seconds: int = 0,
+        conversation_id: str | None = None,
+        retry_allowed: bool = True,
+    ):
+        super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds
+        self.conversation_id = conversation_id
+        self.retry_allowed = retry_allowed
+
+
+_provider_cooldown_until = 0.0
+_provider_cooldown_lock = Lock()
+_PROVIDER_DEFAULT_COOLDOWN_SECONDS = 5
+_BUDGET_DEFAULT_COOLDOWN_SECONDS = 60
+
+
+def _parse_retry_after(value: str | None) -> int | None:
+    if not value:
+        return None
+    try:
+        seconds = float(value)
+        if math.isfinite(seconds):
+            return max(0, math.ceil(seconds))
+    except ValueError:
+        pass
+    try:
+        retry_at = parsedate_to_datetime(value)
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=timezone.utc)
+        return max(
+            0,
+            math.ceil((retry_at - datetime.now(timezone.utc)).total_seconds()),
+        )
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _record_provider_cooldown(seconds: int) -> None:
+    if seconds <= 0:
+        return
+    global _provider_cooldown_until
+    with _provider_cooldown_lock:
+        _provider_cooldown_until = max(
+            _provider_cooldown_until,
+            time.monotonic() + seconds,
+        )
+
+
+def _provider_cooldown_remaining() -> int:
+    with _provider_cooldown_lock:
+        return max(0, math.ceil(_provider_cooldown_until - time.monotonic()))
+
+
+def _provider_error(
+    response: httpx.Response,
+    conversation_id: str,
+    retry_allowed: bool,
+) -> AgentProviderError:
+    try:
+        provider_body = response.json()
+    except ValueError:
+        provider_body = {}
+    provider_text = json.dumps(provider_body, ensure_ascii=False).casefold()
+    budget_exhausted = "in_flight_budget_exhausted" in provider_text
+
+    retry_after_header = response.headers.get("Retry-After")
+    if not retry_after_header and isinstance(provider_body, dict):
+        provider_error = provider_body.get("error")
+        metadata = (
+            provider_error.get("metadata")
+            if isinstance(provider_error, dict)
+            else None
+        )
+        provider_headers = (
+            metadata.get("headers")
+            if isinstance(metadata, dict)
+            else None
+        )
+        if isinstance(provider_headers, dict):
+            retry_after_header = next(
+                (
+                    str(value)
+                    for key, value in provider_headers.items()
+                    if isinstance(key, str)
+                    and key.casefold() == "retry-after"
+                    and value is not None
+                ),
+                None,
+            )
+
+    retry_after = _parse_retry_after(retry_after_header)
+    transient = response.status_code in {429, 500, 502, 503, 504}
+    if budget_exhausted:
+        retry_after = (
+            _BUDGET_DEFAULT_COOLDOWN_SECONDS
+            if retry_after is None
+            else retry_after
+        )
+        message = (
+            "Twiggy's AI provider is temporarily at capacity. Your conversation "
+            f"and cart are preserved. Try again in {retry_after} seconds, or "
+            "use “Show my cart” while the assistant is cooling down."
+        )
+    elif transient:
+        retry_after = (
+            _PROVIDER_DEFAULT_COOLDOWN_SECONDS
+            if retry_after is None
+            else retry_after
+        )
+        message = (
+            "Twiggy's AI provider is temporarily unavailable. Your conversation "
+            f"and cart are preserved. You can retry in {retry_after} seconds."
+        )
+    elif response.status_code == 402:
+        retry_after = 0
+        message = (
+            "Twiggy couldn't complete that AI request. Your conversation and "
+            "cart are preserved. Please try again later."
+        )
+    else:
+        retry_after = retry_after or 0
+        message = (
+            "Twiggy couldn't complete that AI request. Your conversation and "
+            "cart are preserved. Please check the service configuration."
+        )
+
+    can_retry = retry_allowed and (transient or budget_exhausted)
+    if transient or budget_exhausted:
+        _record_provider_cooldown(retry_after)
+
+    if retry_allowed and not can_retry:
+        message += " Automatic retry is unavailable for this provider error."
+    elif not retry_allowed:
+        message += (
+            " A previous tool step may have completed, so retry is disabled to "
+            "prevent duplicate actions. Check your cart or order status first."
+        )
+
+    return AgentProviderError(
+        message,
+        retry_after_seconds=retry_after,
+        conversation_id=conversation_id,
+        retry_allowed=can_retry,
+    )
 
 
 _dish_by_id = {dish["id"]: dish for dish in dish_catalog}
@@ -166,6 +322,101 @@ def _user_requested_cart_change(message: str) -> bool:
     ))
 
 
+def _explicit_order_quantity(message: str) -> int | None:
+    if not _user_requested_cart_change(message):
+        return None
+    dish_quantities = _explicit_dish_quantities(message)
+    if len(set(dish_quantities.values())) > 1:
+        return None
+    quantity_matches = re.findall(
+        r"\b(?:add|order|buy|include)\s+(\d+)\b",
+        message,
+        re.IGNORECASE,
+    )
+    if len(quantity_matches) != 1:
+        return None
+    quantity = int(quantity_matches[0])
+    if 1 <= quantity <= 20:
+        return quantity
+    return None
+
+
+def _plural_variants(phrase: str) -> list[str]:
+    variants = [phrase]
+    if phrase.endswith("y") and len(phrase) > 2 and phrase[-2] not in "aeiou":
+        variants.append(phrase[:-1] + "ies")
+    variants.append(phrase + "s")
+    variants.append(phrase + "es")
+    return variants
+
+
+def _explicit_dish_quantities(message: str) -> dict[str, int]:
+    quantities: dict[str, int] = {}
+    lowered = re.sub(r"\s+", " ", message.casefold())
+
+    # Pass 1: Match full/base dish names longest-first so multi-dish orders
+    # sharing common words (e.g., "2 Chicken Biryani and 1 Paneer Biryani")
+    # do not cross-contaminate each other.
+    phrase_to_dish_ids: dict[str, list[str]] = {}
+    word_to_dish_ids: dict[str, list[str]] = {}
+    for dish in dish_catalog:
+        dish_id = dish.get("id")
+        name = str(dish.get("name", "")).strip().casefold()
+        if not dish_id or not name:
+            continue
+        base = re.sub(r"\s*\([^)]*\)\s*", " ", name).strip()
+        for phrase in {name, base}:
+            if phrase:
+                phrase_to_dish_ids.setdefault(phrase, []).append(dish_id)
+        for word in re.findall(r"[a-z]+", base):
+            if len(word) >= 3:
+                word_to_dish_ids.setdefault(word, []).append(dish_id)
+
+    matched_spans: list[tuple[int, int]] = []
+
+    def _overlaps(start: int, end: int) -> bool:
+        return any(start < s_end and end > s_start for s_start, s_end in matched_spans)
+
+    for phrase in sorted(phrase_to_dish_ids, key=len, reverse=True):
+        escaped = "|".join(re.escape(v) for v in _plural_variants(phrase))
+        for match in re.finditer(
+            rf"\b(\d{{1,2}})\s+(?:of\s+)?(?:{escaped})\b",
+            lowered,
+        ):
+            start, end = match.span()
+            if _overlaps(start, end):
+                continue
+            quantity = int(match.group(1))
+            if 1 <= quantity <= 20:
+                matched_spans.append((start, end))
+                for dish_id in phrase_to_dish_ids[phrase]:
+                    quantities[dish_id] = quantity
+
+    # Pass 2: Fallback to single-word tokens only for unmatched spans
+    # (e.g., "Add 2 dosas and 3 idlis").
+    for word in sorted(word_to_dish_ids, key=len, reverse=True):
+        escaped = "|".join(re.escape(v) for v in _plural_variants(word))
+        for match in re.finditer(
+            rf"\b(\d{{1,2}})\s+(?:of\s+)?(?:{escaped})\b",
+            lowered,
+        ):
+            start, end = match.span()
+            if _overlaps(start, end):
+                continue
+            quantity = int(match.group(1))
+            if 1 <= quantity <= 20:
+                matched_spans.append((start, end))
+                for dish_id in word_to_dish_ids[word]:
+                    quantities.setdefault(dish_id, quantity)
+
+    return quantities
+
+
+def _eggetarian_dish_compatible(dish: dict[str, Any]) -> bool:
+    veg_type = dish.get("veg_type")
+    return isinstance(veg_type, str) and veg_type.strip().casefold() in {"veg", "egg"}
+
+
 def _tool_error_detail(result: Any, parsed: Any, summary: str) -> str:
     if isinstance(parsed, dict):
         detail = parsed.get("detail") or parsed.get("message")
@@ -302,6 +553,535 @@ class AgentService:
             "requires_confirmation": False,
         }
 
+    @staticmethod
+    def _cart_read_request(message: str) -> bool:
+        lowered = message.casefold()
+        return bool(
+            re.search(r"\b(?:show|view|see|display|check)\b.*\bcart\b", lowered)
+            or re.search(r"\bwhat(?:'s| is)\s+in\s+my\s+cart\b", lowered)
+        )
+
+    @staticmethod
+    def _cancel_request(message: str) -> bool:
+        if re.search(
+            r"\b(?:don't|do not|never)\s+(?:please\s+)?cancel\b",
+            message,
+            re.IGNORECASE,
+        ):
+            return False
+        return bool(re.search(
+            r"^\s*(?:(?:please|can you)\s+)?cancel\s+(?:(?:my|the)\s+)?order\b",
+            message,
+            re.IGNORECASE,
+        ))
+
+    @staticmethod
+    def _less_spicy_request(message: str) -> bool:
+        return bool(re.search(
+            r"\b(?:less\s+spicy|less\s+spice|low\s+spice|milder|mildly\s+spiced|mild|"
+            r"less\s+heat|not\s+(?:as|too|very)\s+spicy|non[- ]spicy|"
+            r"don't\s+(?:want|make)\s+(?:it\s+)?spicy|"
+            r"do\s+not\s+(?:want|make)\s+(?:it\s+)?spicy|"
+            r"avoid\s+spicy|without\s+spice|not\s+spicy|no\s+spice|"
+            r"something\s+milder)\b",
+            message,
+            re.IGNORECASE,
+        ))
+
+    @staticmethod
+    def _positive_spicy_request(message: str) -> bool:
+        if AgentService._less_spicy_request(message):
+            return False
+        return bool(re.search(
+            r"\b(?:very\s+spicy|extra\s+spicy|spicy|hot|high\s+spice)\b",
+            message,
+            re.IGNORECASE,
+        ))
+
+    def _save_direct_response(
+        self,
+        conversation: AgentConversation,
+        message: str,
+        reply: str,
+        tool_calls: list[dict[str, Any]],
+        cart: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        state = conversation.state or {}
+        self._set_conversation_state(conversation, state)
+        self._save_turn(conversation, message, reply)
+        return {
+            "conversation_id": conversation.conversation_id,
+            "reply": reply,
+            "tool_calls": tool_calls,
+            "cart": cart,
+            "requires_confirmation": bool(state.get("pending_confirmation")),
+        }
+
+    async def _view_cart_response(
+        self,
+        conversation: AgentConversation,
+        message: str,
+    ) -> dict[str, Any]:
+        try:
+            raw_result = await self.mcp.call_tool("view_cart", {})
+            cart, summary = _parse_tool_result(raw_result)
+            if getattr(raw_result, "isError", False) or not isinstance(cart, dict):
+                detail = _tool_error_detail(raw_result, cart, summary)
+                raise MCPClientError(detail)
+        except MCPClientError as exc:
+            return self._save_direct_response(
+                conversation,
+                message,
+                f"I couldn't retrieve your cart right now: {exc}",
+                [{
+                    "name": "view_cart",
+                    "arguments": {},
+                    "status": "failed",
+                    "result": {"detail": str(exc)},
+                    "result_summary": str(exc),
+                }],
+                (conversation.state or {}).get("cart"),
+            )
+
+        state = conversation.state or {}
+        state["cart"] = cart
+        self._set_conversation_state(conversation, state)
+        items = cart.get("items") or []
+        if not items:
+            reply = "Your cart is empty."
+        else:
+            details = ", ".join(
+                f"{item.get('quantity', 0)} × {item.get('name', 'Dish')} "
+                f"(₹{item.get('price', 0)} each)"
+                for item in items
+                if isinstance(item, dict)
+            )
+            reply = f"Your cart has {details}. The total is ₹{cart.get('total', 0)}."
+        return self._save_direct_response(
+            conversation,
+            message,
+            reply,
+            [{
+                "name": "view_cart",
+                "arguments": {},
+                "status": "completed",
+                "result": cart,
+                "result_summary": _summarize(cart),
+            }],
+            cart,
+        )
+
+    async def _cancel_order_response(
+        self,
+        conversation: AgentConversation,
+        message: str,
+    ) -> dict[str, Any]:
+        orders = (
+            self.db.query(Order)
+            .filter(Order.user_id == self.user.id)
+            .order_by(Order.created_at.desc(), Order.id.desc())
+            .all()
+        )
+        if not orders:
+            return self._save_direct_response(
+                conversation,
+                message,
+                "I don't see any orders on your account to cancel.",
+                [],
+                (conversation.state or {}).get("cart"),
+            )
+
+        tracked: list[tuple[Order, dict[str, Any]]] = []
+        tool_calls: list[dict[str, Any]] = []
+        for order in orders:
+            arguments = {"order_number": order.order_number}
+            try:
+                raw_result = await self.mcp.call_tool("track_order", arguments)
+                result, summary = _parse_tool_result(raw_result)
+                if (
+                    getattr(raw_result, "isError", False)
+                    or not isinstance(result, dict)
+                    or result.get("order_number") != order.order_number
+                ):
+                    detail = _tool_error_detail(raw_result, result, summary)
+                    raise MCPClientError(detail)
+            except MCPClientError as exc:
+                tool_calls.append({
+                    "name": "track_order",
+                    "arguments": arguments,
+                    "status": "failed",
+                    "result": {"detail": str(exc)},
+                    "result_summary": str(exc),
+                })
+                return self._save_direct_response(
+                    conversation,
+                    message,
+                    "I couldn't verify your order status, so I haven't cancelled anything. Please try again.",
+                    tool_calls,
+                    (conversation.state or {}).get("cart"),
+                )
+            tool_calls.append({
+                "name": "track_order",
+                "arguments": arguments,
+                "status": "completed",
+                "result": result,
+                "result_summary": _summarize(result),
+            })
+            tracked.append((order, result))
+
+        eligible = [
+            (order, result)
+            for order, result in tracked
+            if result.get("status") == "PLACED"
+        ]
+        if not eligible:
+            latest_status = tracked[0][1].get("status")
+            detail = (
+                f" Your latest order is {latest_status}."
+                if latest_status
+                else ""
+            )
+            reply = (
+                "I couldn't find an order that is still eligible for cancellation. "
+                f"Only orders in PLACED status can be cancelled.{detail}"
+            )
+            return self._save_direct_response(
+                conversation,
+                message,
+                reply,
+                tool_calls,
+                (conversation.state or {}).get("cart"),
+            )
+        if len(eligible) > 1:
+            order_numbers = ", ".join(order.order_number for order, _ in eligible)
+            return self._save_direct_response(
+                conversation,
+                message,
+                f"You have multiple eligible orders. Which one should I cancel: {order_numbers}?",
+                tool_calls,
+                (conversation.state or {}).get("cart"),
+            )
+
+        order, _ = eligible[0]
+        arguments = {"order_number": order.order_number}
+        try:
+            raw_result = await self.mcp.call_tool("cancel_order", arguments)
+            result, summary = _parse_tool_result(raw_result)
+            cancel_message = (
+                str(result.get("message", "")).casefold()
+                if isinstance(result, dict)
+                else ""
+            )
+            negative_cancel_message = bool(re.search(
+                r"\b(?:cannot|can't|couldn't|could not|not cancel|unable to|failed)\b",
+                cancel_message,
+            ))
+            if (
+                getattr(raw_result, "isError", False)
+                or not isinstance(result, dict)
+                or result.get("order_number") != order.order_number
+                or str(result.get("status", "")).strip().upper() != "CANCELLED"
+                or "cancel" not in cancel_message
+                or negative_cancel_message
+            ):
+                detail = _tool_error_detail(raw_result, result, summary)
+                raise MCPClientError(detail)
+        except MCPClientError as exc:
+            tool_calls.append({
+                "name": "cancel_order",
+                "arguments": arguments,
+                "status": "failed",
+                "result": {"detail": str(exc)},
+                "result_summary": str(exc),
+            })
+            return self._save_direct_response(
+                conversation,
+                message,
+                f"I couldn't cancel order {order.order_number}: {exc}",
+                tool_calls,
+                (conversation.state or {}).get("cart"),
+            )
+
+        tool_calls.append({
+            "name": "cancel_order",
+            "arguments": arguments,
+            "status": "completed",
+            "result": result,
+            "result_summary": _summarize(result),
+        })
+        return self._save_direct_response(
+            conversation,
+            message,
+            f"Order {order.order_number} was cancelled.",
+            tool_calls,
+            (conversation.state or {}).get("cart"),
+        )
+
+    def _dish_matches_profile(self, dish: dict[str, Any]) -> bool:
+        if self.user.diet == "veg" and dish.get("veg_type") != "veg":
+            return False
+        if self.user.diet == "jain" and not (
+            dish.get("veg_type") == "veg" and dish.get("jain_friendly")
+        ):
+            return False
+        if (
+            self.user.diet == "eggetarian"
+            and not _eggetarian_dish_compatible(dish)
+        ):
+            return False
+        allergens = dish.get("allergens")
+        blocked = {
+            str(allergen).strip().casefold()
+            for allergen in self.user.allergens or []
+        }
+        if blocked and not isinstance(allergens, list):
+            return False
+        if blocked.intersection(
+            str(allergen).strip().casefold()
+            for allergen in allergens or []
+        ):
+            return False
+        price = dish.get("price")
+        return (
+            isinstance(price, (int, float))
+            and not isinstance(price, bool)
+            and price <= float(self.user.budget or 500)
+        )
+
+    async def _less_spicy_response(
+        self,
+        conversation: AgentConversation,
+        message: str,
+    ) -> dict[str, Any]:
+        state = conversation.state or {}
+        tool_calls: list[dict[str, Any]] = []
+        try:
+            raw_cart = await self.mcp.call_tool("view_cart", {})
+            cart, cart_summary = _parse_tool_result(raw_cart)
+            if getattr(raw_cart, "isError", False) or not isinstance(cart, dict):
+                detail = _tool_error_detail(raw_cart, cart, cart_summary)
+                raise MCPClientError(detail)
+        except MCPClientError as exc:
+            return self._save_direct_response(
+                conversation,
+                message,
+                f"I couldn't check your cart before looking for milder options: {exc}",
+                [{
+                    "name": "view_cart",
+                    "arguments": {},
+                    "status": "failed",
+                    "result": {"detail": str(exc)},
+                    "result_summary": str(exc),
+                }],
+                state.get("cart"),
+            )
+
+        state["cart"] = cart
+        tool_calls.append({
+            "name": "view_cart",
+            "arguments": {},
+            "status": "completed",
+            "result": cart,
+            "result_summary": _summarize(cart),
+        })
+        cart_items = [
+            item for item in cart.get("items", [])
+            if isinstance(item, dict)
+        ]
+        if len(cart_items) > 1:
+            names = ", ".join(str(item.get("name", "dish")) for item in cart_items)
+            self._set_conversation_state(conversation, state)
+            return self._save_direct_response(
+                conversation,
+                message,
+                f"Which dish would you like a less-spicy replacement for: {names}? I haven't changed your cart.",
+                tool_calls,
+                cart,
+            )
+
+        selected = state.get("selected_dishes") or []
+        if not cart_items and len(selected) > 1:
+            names = ", ".join(
+                str(item.get("name", "dish"))
+                for item in selected
+                if isinstance(item, dict)
+            )
+            self._set_conversation_state(conversation, state)
+            return self._save_direct_response(
+                conversation,
+                message,
+                f"Which dish should I find a less-spicy alternative for: {names}? I haven't changed your cart.",
+                tool_calls,
+                cart,
+            )
+
+        target = None
+        if cart_items:
+            target = _dish_by_id.get(cart_items[0].get("dish_id"))
+        elif len(selected) == 1 and isinstance(selected[0], dict):
+            target = _dish_by_id.get(selected[0].get("id"))
+
+        target_spice = target.get("spice_level") if target else None
+        if isinstance(target_spice, bool) or not isinstance(target_spice, (int, float)):
+            target = None
+            maximum_spice = 2
+        else:
+            maximum_spice = int(target_spice) - 1
+
+        restaurant_id = (
+            target.get("restaurant_id")
+            if target
+            else state.get("selected_restaurant")
+        )
+        search_result: dict[str, Any] | None = None
+        if not restaurant_id:
+            arguments = {
+                "city": self.user.city,
+                "diet": self.user.diet or "veg",
+                "max_price": int(self.user.budget or 500),
+                "allergens": list(self.user.allergens or []),
+                "max_spice_level": maximum_spice,
+            }
+            try:
+                raw_search = await self.mcp.call_tool("search_restaurants", arguments)
+                search_result, summary = _parse_tool_result(raw_search)
+                if (
+                    getattr(raw_search, "isError", False)
+                    or not isinstance(search_result, dict)
+                ):
+                    detail = _tool_error_detail(raw_search, search_result, summary)
+                    raise MCPClientError(detail)
+            except MCPClientError as exc:
+                tool_calls.append({
+                    "name": "search_restaurants",
+                    "arguments": arguments,
+                    "status": "failed",
+                    "result": {"detail": str(exc)},
+                    "result_summary": str(exc),
+                })
+                self._set_conversation_state(conversation, state)
+                return self._save_direct_response(
+                    conversation,
+                    message,
+                    f"I couldn't search for milder dishes right now: {exc}",
+                    tool_calls,
+                    cart,
+                )
+            search_result = self._restaurant_page(search_result, arguments, state)
+            tool_calls.append({
+                "name": "search_restaurants",
+                "arguments": arguments,
+                "status": "completed",
+                "result": search_result,
+                "result_summary": _summarize(search_result),
+            })
+
+        restaurants = (
+            [restaurant for restaurant in restaurant_catalog if restaurant.get("id") == restaurant_id]
+            if restaurant_id
+            else [
+                restaurant for restaurant in (search_result or {}).get("restaurants", [])
+                if isinstance(restaurant, dict) and restaurant.get("is_open")
+            ]
+        )
+        restaurants = restaurants[:1] if restaurant_id else restaurants[:3]
+        if not restaurants:
+            self._set_conversation_state(conversation, state)
+            return self._save_direct_response(
+                conversation,
+                message,
+                "I couldn't find an open restaurant with verified milder dishes in your city and budget. I haven't changed your cart.",
+                tool_calls,
+                cart,
+            )
+
+        alternatives: list[dict[str, Any]] = []
+        for restaurant in restaurants:
+            restaurant_id_for_menu = restaurant.get("id")
+            if not isinstance(restaurant_id_for_menu, str):
+                continue
+            arguments = {"restaurant_id": restaurant_id_for_menu}
+            try:
+                raw_menu = await self.mcp.call_tool("get_menu", arguments)
+                menu_result, summary = _parse_tool_result(raw_menu)
+                if (
+                    getattr(raw_menu, "isError", False)
+                    or not isinstance(menu_result, dict)
+                    or not isinstance(menu_result.get("menu"), list)
+                ):
+                    detail = _tool_error_detail(raw_menu, menu_result, summary)
+                    raise MCPClientError(detail)
+            except MCPClientError as exc:
+                tool_calls.append({
+                    "name": "get_menu",
+                    "arguments": arguments,
+                    "status": "failed",
+                    "result": {"detail": str(exc)},
+                    "result_summary": str(exc),
+                })
+                continue
+
+            menu = [
+                dish for dish in menu_result["menu"]
+                if isinstance(dish, dict)
+                and isinstance(dish.get("spice_level"), (int, float))
+                and not isinstance(dish.get("spice_level"), bool)
+                and dish["spice_level"] <= maximum_spice
+                and self._dish_matches_profile(dish)
+                and (not target or dish.get("id") != target.get("id"))
+            ]
+            if cart_items and target:
+                quantity = int(cart_items[0].get("quantity", 1))
+                current_subtotal = float(cart_items[0].get("subtotal", 0))
+                other_cart_total = float(cart.get("total", 0)) - current_subtotal
+                menu = [
+                    dish for dish in menu
+                    if other_cart_total + float(dish["price"]) * quantity
+                    <= float(self.user.budget or 500)
+                ]
+            menu.sort(
+                key=lambda dish: (
+                    -(dish.get("rating") if isinstance(dish.get("rating"), (int, float)) else 0),
+                    dish.get("price", 0),
+                )
+            )
+            menu_result["menu"] = menu
+            alternatives.extend(menu)
+            tool_calls.append({
+                "name": "get_menu",
+                "arguments": arguments,
+                "status": "completed",
+                "result": menu_result,
+                "result_summary": f"Found {len(menu)} verified milder menu options.",
+            })
+
+        state["selected_dishes"] = alternatives
+        if alternatives:
+            state["selected_restaurant"] = alternatives[0].get("restaurant_id")
+        self._set_conversation_state(conversation, state)
+        if alternatives:
+            baseline = (
+                f" less spicy than {target.get('name')}"
+                if target
+                else " with spice level 2 or lower"
+            )
+            reply = (
+                f"Here are verified dishes{baseline}. I haven't changed your cart; "
+                "tell me which one you'd like if you want to add it."
+            )
+        else:
+            reply = (
+                "I couldn't find a verified milder dish in those menus. "
+                "I haven't changed your cart. Would you like me to check another city or restaurant?"
+            )
+        return self._save_direct_response(
+            conversation,
+            message,
+            reply,
+            tool_calls,
+            cart,
+        )
+
     def _system_prompt(self, conversation: AgentConversation) -> str:
         profile = {
             "city": self.user.city,
@@ -322,6 +1102,9 @@ class AgentService:
             "When an exact restaurant ID is supplied with a menu request, call get_menu once with that ID directly; "
             "do not search first and never substitute another restaurant. "
             "For discovery, call search_restaurants with the explicit city, budget, and dish search term or food type when applicable. "
+            "Pass explicitly requested cuisine and delivery-time filters to search_restaurants. "
+            f"Map a request for spicy food to spice_level {SPICY_MIN_LEVEL} or higher. "
+            "Use explicit numeric order quantities exactly; do not default an explicit quantity to one. "
             "The search results are ranked by returned distance, then rating; show no more than three restaurants initially. "
             "For dish recommendations, inspect menus only for selected restaurants and show one or two matching dishes per restaurant. "
             "Do not repeat dishes. Only describe distance or delivery time when returned by a tool, and name the distance reference "
@@ -527,6 +1310,43 @@ class AgentService:
                 or not re.search(type_terms[food_type], message, re.IGNORECASE)
             ):
                 args.pop("veg_type", None)
+            cuisine = args.get("cuisine")
+            if not isinstance(cuisine, str) or not cuisine.strip() or not re.search(
+                rf"(?<!\w){re.escape(cuisine.strip())}(?!\w)",
+                message,
+                re.IGNORECASE,
+            ):
+                args.pop("cuisine", None)
+            requested_cuisines = {
+                restaurant.get("cuisine")
+                for restaurant in restaurant_catalog
+                if isinstance(restaurant.get("cuisine"), str)
+                and re.search(
+                    rf"(?<!\w){re.escape(restaurant['cuisine'])}(?!\w)",
+                    message,
+                    re.IGNORECASE,
+                )
+            }
+            if len(requested_cuisines) == 1:
+                args["cuisine"] = requested_cuisines.pop()
+
+            delivery_time = re.search(
+                r"\b(\d+)\s*(?:minutes?|mins?)\b",
+                message,
+                re.IGNORECASE,
+            )
+            if delivery_time:
+                requested_minutes = int(delivery_time.group(1))
+                if not 1 <= requested_minutes <= 240:
+                    return None, "Please request a delivery estimate between 1 and 240 minutes."
+                args["max_delivery_time"] = requested_minutes
+            else:
+                args.pop("max_delivery_time", None)
+
+            if self._positive_spicy_request(message):
+                args["min_spice_level"] = SPICY_MIN_LEVEL
+            else:
+                args.pop("min_spice_level", None)
 
         if name == "get_menu":
             restaurant_id = args.get("restaurant_id")
@@ -617,7 +1437,7 @@ class AgentService:
                 return None, "That dish is not suitable for your Jain preference."
             if (
                 self.user.diet == "eggetarian"
-                and selected.get("veg_type") == "nonveg"
+                and not _eggetarian_dish_compatible(selected)
             ):
                 return None, "That dish conflicts with your eggetarian preference."
             dish_allergens = {
@@ -746,7 +1566,10 @@ class AgentService:
                 dish.get("veg_type") == "veg" and dish.get("jain_friendly")
             ):
                 continue
-            if self.user.diet == "eggetarian" and dish.get("veg_type") == "nonveg":
+            if (
+                self.user.diet == "eggetarian"
+                and not _eggetarian_dish_compatible(dish)
+            ):
                 continue
             if requested_type and dish.get("veg_type") != requested_type:
                 continue
@@ -934,7 +1757,10 @@ class AgentService:
         conversation_id: str | None,
         message: str,
         explicit_confirmation: bool,
+        retry: bool = False,
     ) -> dict:
+        if retry:
+            explicit_confirmation = False
         conversation = self._conversation(conversation_id)
         state = conversation.state or {}
         confirmation_pending_before_turn = bool(state.get("pending_confirmation"))
@@ -973,14 +1799,29 @@ class AgentService:
                 ),
             }
 
+        if self._cart_read_request(message):
+            return await self._view_cart_response(conversation, message)
+
+        if self._cancel_request(message):
+            return await self._cancel_order_response(conversation, message)
+
+        if self._less_spicy_request(message):
+            return await self._less_spicy_response(conversation, message)
+
         if not config.llm_api_key:
             raise AgentServiceError(
                 "AI chat is not configured. Add LLM_API_KEY to the project-root .env file "
                 "and restart the backend. See .env.example for the supported settings."
             )
 
-        if explicit_confirmation and state.get("pending_confirmation"):
-            pass
+        cooldown = _provider_cooldown_remaining()
+        if cooldown:
+            raise AgentProviderError(
+                "Twiggy's AI provider is cooling down after a temporary failure. "
+                f"Your conversation and cart are preserved. Try again in {cooldown} seconds.",
+                retry_after_seconds=cooldown,
+                conversation_id=conversation.conversation_id,
+            )
 
         try:
             tool_definitions = await self.mcp.list_tools()
@@ -1030,10 +1871,49 @@ class AgentService:
                     response.raise_for_status()
                     payload = response.json()
             except httpx.HTTPStatusError as exc:
-                detail = exc.response.text[:500]
-                raise AgentServiceError(f"LLM provider returned an error: {detail}") from exc
+                can_retry = not any(
+                    tool.get("status") in {"completed", "failed"}
+                    and tool.get("name") in {
+                        "add_to_cart",
+                        "preview_order",
+                        "place_order",
+                        "cancel_order",
+                    }
+                    for tool in tool_calls_trace
+                )
+                raise _provider_error(
+                    exc.response,
+                    conversation.conversation_id,
+                    can_retry,
+                ) from exc
             except httpx.RequestError as exc:
-                raise AgentServiceError(f"Cannot reach the LLM provider: {exc}") from exc
+                _record_provider_cooldown(_PROVIDER_DEFAULT_COOLDOWN_SECONDS)
+                can_retry = not any(
+                    tool.get("status") in {"completed", "failed"}
+                    and tool.get("name") in {
+                        "add_to_cart",
+                        "preview_order",
+                        "place_order",
+                        "cancel_order",
+                    }
+                    for tool in tool_calls_trace
+                )
+                message_for_user = (
+                    "Twiggy couldn't reach the AI provider. Your conversation and "
+                    "cart are preserved. Try again in "
+                    f"{_PROVIDER_DEFAULT_COOLDOWN_SECONDS} seconds."
+                )
+                if not can_retry:
+                    message_for_user += (
+                        " A previous tool step may have completed, so retry is "
+                        "disabled to prevent duplicate actions."
+                    )
+                raise AgentProviderError(
+                    message_for_user,
+                    retry_after_seconds=_PROVIDER_DEFAULT_COOLDOWN_SECONDS,
+                    conversation_id=conversation.conversation_id,
+                    retry_allowed=can_retry,
+                ) from exc
 
             choice = payload.get("choices", [{}])[0]
             assistant_message = choice.get("message") or {}
@@ -1058,6 +1938,14 @@ class AgentService:
                     arguments = {}
 
                 if name == "add_to_cart":
+                    dish_quantities = _explicit_dish_quantities(message)
+                    dish_id = arguments.get("dish_id")
+                    if dish_id in dish_quantities:
+                        arguments["quantity"] = dish_quantities[dish_id]
+                    else:
+                        requested_quantity = _explicit_order_quantity(message)
+                        if requested_quantity is not None:
+                            arguments["quantity"] = requested_quantity
                     if re.search(r"\b(remove|delete)\b.*\b(last|previous)\b.*\b(item|dish)\b", message.lower()):
                         cart_items = state.get("cart", {}).get("items") or []
                         if cart_items:

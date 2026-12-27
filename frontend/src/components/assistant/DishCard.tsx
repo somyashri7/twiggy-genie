@@ -1,7 +1,7 @@
 import { Flame, Leaf, Minus, Plus, Star } from 'lucide-react'
 import { useState } from 'react'
 import toast from 'react-hot-toast'
-import { useCart } from '../../context/CartContext'
+import { useCart } from '../../context/useCart'
 import { getErrorMessage } from '../../services/api'
 import DishImage from '../DishImage'
 import type { Dish } from '../../types'

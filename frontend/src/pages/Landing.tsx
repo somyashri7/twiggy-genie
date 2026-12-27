@@ -1,6 +1,6 @@
 import { ArrowRight, Bot, MapPin, ShieldCheck, Sparkles } from 'lucide-react'
 import { Link } from 'react-router-dom'
-import { useAuth } from '../context/AuthContext'
+import { useAuth } from '../context/useAuth'
 
 export default function Landing() {
   const { isAuthenticated } = useAuth()

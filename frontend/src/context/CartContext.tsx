@@ -1,21 +1,10 @@
-import { createContext, useContext, useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
+import toast from 'react-hot-toast'
 import type { Cart } from '../types'
 import { cartService } from '../services/cartService'
-import { useAuth } from './AuthContext'
-
-interface CartContextValue {
-  cart: Cart
-  loading: boolean
-  isOpen: boolean
-  setIsOpen: (open: boolean) => void
-  refreshCart: () => Promise<void>
-  addToCart: (dishId: string, quantity?: number) => Promise<void>
-  updateQuantity: (dishId: string, quantity: number) => Promise<void>
-  removeItem: (dishId: string) => Promise<void>
-  clearCart: () => Promise<void>
-}
-
-const CartContext = createContext<CartContextValue | null>(null)
+import { getErrorMessage } from '../services/api'
+import { useAuth } from './useAuth'
+import { CartContext } from './useCart'
 
 export function CartProvider({ children }: { children: React.ReactNode }) {
   const { isAuthenticated } = useAuth()
@@ -23,7 +12,7 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(false)
   const [isOpen, setIsOpen] = useState(false)
 
-  const refreshCart = async () => {
+  const refreshCart = useCallback(async () => {
     if (!isAuthenticated) return
     setLoading(true)
     try {
@@ -31,10 +20,21 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setLoading(false)
     }
-  }
+  }, [isAuthenticated])
 
   useEffect(() => {
-    if (isAuthenticated) void refreshCart()
+    if (!isAuthenticated) return
+    let active = true
+    cartService.get()
+      .then(data => {
+        if (active) setCart(data)
+      })
+      .catch(error => {
+        if (active) toast.error(getErrorMessage(error, 'Could not load your cart.'))
+      })
+    return () => {
+      active = false
+    }
   }, [isAuthenticated])
 
   const addToCart = async (dishId: string, quantity = 1) => {
@@ -66,10 +66,4 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
       {children}
     </CartContext.Provider>
   )
-}
-
-export function useCart() {
-  const context = useContext(CartContext)
-  if (!context) throw new Error('useCart must be used within CartProvider')
-  return context
 }

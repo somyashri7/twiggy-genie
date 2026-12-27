@@ -1,3 +1,4 @@
+import os
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -81,11 +82,23 @@ def login(data: LoginRequest, db: Session = Depends(get_db)):
     }
 
 
+def _eval_endpoint_enabled() -> bool:
+    explicit = os.getenv("ENABLE_EVAL_ENDPOINT")
+    if explicit is not None:
+        return explicit.strip().casefold() in {"1", "true", "yes", "on"}
+    return os.getenv("ENVIRONMENT", "development").strip().casefold() != "production"
+
+
 @router.post("/eval/token")
 def create_eval_token(
     data: EvalTokenRequest,
     db: Session = Depends(get_db)
 ):
+    if not _eval_endpoint_enabled():
+        raise HTTPException(
+            status_code=403,
+            detail="Evaluation token endpoint is disabled in this environment",
+        )
     # Each evaluation receives a completely new user.
     unique_email = f"eval-{uuid.uuid4().hex}@twiggy.local"
 

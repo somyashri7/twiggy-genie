@@ -1,7 +1,7 @@
 import { Link, NavLink, Outlet, useNavigate } from 'react-router-dom'
 import { Bot, Home, ListOrdered, LogOut, ShoppingBag, Store, User } from 'lucide-react'
-import { useAuth } from '../../context/AuthContext'
-import { useCart } from '../../context/CartContext'
+import { useAuth } from '../../context/useAuth'
+import { useCart } from '../../context/useCart'
 import CartDrawer from '../cart/CartDrawer'
 
 export default function MainLayout() {

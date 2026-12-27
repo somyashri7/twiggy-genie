@@ -3,7 +3,7 @@ import { AlertTriangle, ArrowLeft, Check } from 'lucide-react'
 import { Link, useNavigate } from 'react-router-dom'
 import toast from 'react-hot-toast'
 import { cartService } from '../services/cartService'
-import { useCart } from '../context/CartContext'
+import { useCart } from '../context/useCart'
 import type { OrderPreview as OrderPreviewType } from '../types'
 
 export default function OrderPreview() {

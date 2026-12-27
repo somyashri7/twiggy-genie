@@ -58,6 +58,7 @@ class PlaceOrderRequest(BaseModel):
 class AgentChatRequest(BaseModel):
     conversation_id: str | None = None
     message: str = Field(min_length=1)
+    retry: bool = False
 
 
 class AgentToolCall(BaseModel):

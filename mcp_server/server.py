@@ -13,6 +13,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.auth.provider import AccessToken, TokenVerifier
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.transport_security import TransportSecuritySettings
 
 PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
 if PROJECT_ROOT not in sys.path:
@@ -27,6 +28,11 @@ API_URL = os.getenv("API_URL", "http://127.0.0.1:8000")
 MCP_HOST = os.getenv("MCP_HOST", "127.0.0.1")
 MCP_PORT = int(os.getenv("MCP_PORT", "8001"))
 ISSUER_URL = os.getenv("ISSUER_URL", "http://127.0.0.1:8000")
+MCP_ALLOWED_HOSTS = [
+    host.strip()
+    for host in os.getenv("MCP_ALLOWED_HOSTS", "").split(",")
+    if host.strip()
+]
 
 
 class RestaurantResult(TypedDict, total=False):
@@ -181,6 +187,15 @@ class TwiggyTokenVerifier(TokenVerifier):
             return None
 
 
+_transport_security = (
+    TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=MCP_ALLOWED_HOSTS,
+    )
+    if MCP_ALLOWED_HOSTS
+    else None
+)
+
 mcp = FastMCP(
     "Twiggy Genie",
     host=MCP_HOST,
@@ -199,7 +214,8 @@ mcp = FastMCP(
         resource_server_url=None,
         required_scopes=["twiggy"],
         validate_token_resource=False
-    )
+    ),
+    transport_security=_transport_security,
 )
 
 
@@ -268,13 +284,17 @@ def search_restaurants(
     max_price: int | None = None,
     allergens: list[str] | None = None,
     min_rating: float | None = None,
+    cuisine: str | None = None,
     search: str | None = None,
+    max_delivery_time: int | None = None,
     veg_type: Literal["veg", "nonveg", "egg"] | None = None,
+    min_spice_level: int | None = None,
+    max_spice_level: int | None = None,
 ) -> RestaurantSearchResult:
     """
     Search available restaurants using city, dietary preferences,
     allergen exclusions, maximum dish price, minimum rating and optional
-    dish or restaurant search terms.
+    cuisine, delivery-time, spice-level, dish or restaurant search terms.
     """
 
     return api_request(
@@ -288,8 +308,12 @@ def search_restaurants(
                 "max_price": max_price,
                 "allergens": allergens or [],
                 "min_rating": min_rating,
+                "cuisine": cuisine,
                 "search": search,
+                "max_delivery_time": max_delivery_time,
                 "veg_type": veg_type,
+                "min_spice_level": min_spice_level,
+                "max_spice_level": max_spice_level,
             }.items()
             if value is not None
         },

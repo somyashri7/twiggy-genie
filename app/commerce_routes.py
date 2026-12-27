@@ -33,8 +33,10 @@ def validate_dish_for_user(dish, user):
         if dish["veg_type"] != "veg" or not dish["jain_friendly"]:
             raise HTTPException(400, "This dish is not Jain-friendly")
 
-    if user.diet == "eggetarian" and dish["veg_type"] == "nonveg":
-        raise HTTPException(400, "This dish is not suitable for an eggetarian")
+    if user.diet == "eggetarian":
+        veg_type = dish.get("veg_type")
+        if not isinstance(veg_type, str) or veg_type.strip().casefold() not in {"veg", "egg"}:
+            raise HTTPException(400, "This dish is not suitable for an eggetarian")
 
     blocked_allergens = {
         str(allergen).strip().casefold()
@@ -456,6 +458,11 @@ def list_orders(
     orders = db.query(Order).filter(
         Order.user_id == user.id
     ).order_by(Order.created_at.desc()).all()
+
+    for order in orders:
+        advance_order_status(order)
+    if orders:
+        db.commit()
 
     return {
         "orders": [

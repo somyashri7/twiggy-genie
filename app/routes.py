@@ -95,13 +95,17 @@ def search_restaurants(
     search: str | None = Query(default=None, max_length=100),
     max_delivery_time: int | None = Query(default=None, ge=1, le=240),
     veg_type: str | None = Query(default=None, pattern="^(veg|nonveg|egg)$"),
+    min_spice_level: int | None = Query(default=None, ge=0, le=5),
+    max_spice_level: int | None = Query(default=None, ge=0, le=5),
 ):
     matches = search_dishes(
         city=city,
         diet=diet,
         max_price=max_price,
         allergens=allergens,
-        min_rating=None
+        min_rating=None,
+        min_spice_level=min_spice_level,
+        max_spice_level=max_spice_level,
     )
 
     if search and search.strip():

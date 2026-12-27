@@ -11,7 +11,7 @@ import app.database as database
 from app.database import Base
 from app.models import Order, OrderConfirmation, User
 from app.order_simulator import ORDER_STAGES, advance_order_status
-from app.restaurant_service import dishes as dish_catalog
+from app.restaurant_service import dishes as dish_catalog, search_dishes
 from app.routes import estimate_delivery_time_minutes, with_restaurant_metadata
 from main import app
 
@@ -197,6 +197,28 @@ def test_city_center_eta_uses_preparation_plus_distance_model():
         enriched["preparation_time_minutes"],
     )
     assert enriched["delivery_time_minutes"] >= enriched["preparation_time_minutes"]
+
+
+def test_spice_filter_is_applied_with_diet_price_and_allergen_filters():
+    matches = search_dishes(
+        city="Bengaluru",
+        diet="veg",
+        max_price=500,
+        allergens=["peanut"],
+        min_spice_level=3,
+    )
+
+    assert matches
+    assert all(item["dish"]["spice_level"] >= 3 for item in matches)
+    assert all(item["dish"]["price"] <= 500 for item in matches)
+    assert all(item["dish"]["veg_type"] == "veg" for item in matches)
+    assert all(
+        "peanut" not in {
+            str(allergen).casefold()
+            for allergen in item["dish"]["allergens"]
+        }
+        for item in matches
+    )
 
 
 def test_backend_budget_allergen_closed_and_preview_snapshot():

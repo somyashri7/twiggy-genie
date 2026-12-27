@@ -11,6 +11,7 @@ def load_json(filename):
 
 restaurants = load_json("restaurants.json")
 dishes = load_json("dishes.json")
+SPICY_MIN_LEVEL = 3
 
 
 def search_dishes(
@@ -18,7 +19,9 @@ def search_dishes(
     diet=None,
     max_price=None,
     allergens=None,
-    min_rating=None
+    min_rating=None,
+    min_spice_level=None,
+    max_spice_level=None,
 ):
     results = []
 
@@ -51,8 +54,10 @@ def search_dishes(
         ):
             continue
 
-        if diet == "eggetarian" and dish["veg_type"] == "nonveg":
-            continue
+        if diet == "eggetarian":
+            veg_type = dish.get("veg_type")
+            if not isinstance(veg_type, str) or veg_type.strip().casefold() not in {"veg", "egg"}:
+                continue
 
         if max_price is not None and dish["price"] > max_price:
             continue
@@ -67,6 +72,21 @@ def search_dishes(
             continue
 
         if min_rating is not None and dish["rating"] < min_rating:
+            continue
+
+        spice_level = dish.get("spice_level")
+        if min_spice_level is not None and (
+            isinstance(spice_level, bool)
+            or not isinstance(spice_level, (int, float))
+            or spice_level < min_spice_level
+        ):
+            continue
+
+        if max_spice_level is not None and (
+            isinstance(spice_level, bool)
+            or not isinstance(spice_level, (int, float))
+            or spice_level > max_spice_level
+        ):
             continue
 
         results.append({

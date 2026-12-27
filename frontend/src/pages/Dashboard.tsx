@@ -2,7 +2,7 @@ import { ArrowRight, Bot, Clock3, MapPin, Search, Sparkles, Star } from 'lucide-
 import { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import toast from 'react-hot-toast'
-import { useAuth } from '../context/AuthContext'
+import { useAuth } from '../context/useAuth'
 import { restaurantService } from '../services/restaurantService'
 import { orderService } from '../services/orderService'
 import { getErrorMessage } from '../services/api'

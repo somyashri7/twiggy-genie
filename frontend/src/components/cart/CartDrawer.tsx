@@ -1,7 +1,7 @@
 import { Minus, Plus, Trash2, X } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import toast from 'react-hot-toast'
-import { useCart } from '../../context/CartContext'
+import { useCart } from '../../context/useCart'
 import { getErrorMessage } from '../../services/api'
 import DishImage from '../DishImage'
 

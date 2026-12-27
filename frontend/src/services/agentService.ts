@@ -17,6 +17,36 @@ export interface AgentResponse {
   requires_confirmation: boolean
 }
 
+export class AgentRequestError extends Error {
+  readonly retryAfterSeconds: number
+  readonly conversationId?: string
+  readonly retryAllowed: boolean
+
+  constructor(
+    message: string,
+    retryAfterSeconds = 0,
+    conversationId?: string,
+    retryAllowed = true,
+  ) {
+    super(message)
+    this.name = 'AgentRequestError'
+    this.retryAfterSeconds = retryAfterSeconds
+    this.conversationId = conversationId
+    this.retryAllowed = retryAllowed
+  }
+}
+
+function retryDelay(response: Response): number {
+  const value = response.headers.get('Retry-After')
+  if (!value) return 0
+  const seconds = Number(value)
+  if (Number.isFinite(seconds)) return Math.max(0, Math.ceil(seconds))
+  const retryAt = Date.parse(value)
+  return Number.isNaN(retryAt)
+    ? 0
+    : Math.max(0, Math.ceil((retryAt - Date.now()) / 1000))
+}
+
 function parseAgentResponse(value: unknown): AgentResponse {
   if (!value || typeof value !== 'object') {
     throw new Error('The assistant returned an invalid response. Please try again.')
@@ -67,6 +97,7 @@ export const agentService = {
     message: string,
     conversationId: string | undefined,
     onEvent: (event: { type: 'tool'; tool: AgentToolCall } | { type: 'token'; text: string } | { type: 'done'; response: unknown } | { type: 'error'; message: string }) => void,
+    retry = false,
   ): Promise<AgentResponse> {
     const token = localStorage.getItem('twiggy_token')
     const response = await fetch(`${API_URL}/api/agent/chat/stream`, {
@@ -75,10 +106,16 @@ export const agentService = {
         'Content-Type': 'application/json',
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
-      body: JSON.stringify({ message, conversation_id: conversationId }),
+      body: JSON.stringify({ message, conversation_id: conversationId, retry }),
     })
     if (!response.ok) {
-      throw new Error(`Assistant request failed (${response.status})`)
+      const retryableStatuses = new Set([408, 425, 429, 500, 502, 503, 504])
+      throw new AgentRequestError(
+        'Twiggy could not complete that request. Please try again.',
+        retryDelay(response),
+        undefined,
+        retryableStatuses.has(response.status),
+      )
     }
     if (!response.body) {
       throw new Error('Streaming is unavailable for this assistant response.')
@@ -101,10 +138,23 @@ export const agentService = {
             | { type: 'tool'; tool: AgentToolCall }
             | { type: 'token'; text: string }
             | { type: 'done'; response: unknown }
-            | { type: 'error'; message: string }
+            | {
+                type: 'error'
+                message: string
+                retry_after_seconds?: number
+                conversation_id?: string
+                retry_allowed?: boolean
+              }
           onEvent(event)
           if (event.type === 'done') finalResponse = event.response
-          if (event.type === 'error') throw new Error(event.message)
+          if (event.type === 'error') {
+            throw new AgentRequestError(
+              event.message,
+              event.retry_after_seconds || 0,
+              event.conversation_id,
+              event.retry_allowed !== false,
+            )
+          }
         } catch (error) {
           if (error instanceof Error) throw error
         }
