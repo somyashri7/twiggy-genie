@@ -1,5 +1,3 @@
-import math
-
 import pytest
 
 from scripts.start_production import (
