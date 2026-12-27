@@ -12,6 +12,7 @@ import time
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 RECENT_OUTPUT_LINES = 50
+DEFAULT_MCP_STARTUP_TIMEOUT_SECONDS = 120.0
 
 
 def _parse_port(env_name: str, default: str) -> int:
@@ -23,6 +24,17 @@ def _parse_port(env_name: str, default: str) -> int:
     if not 1 <= port <= 65535:
         raise ValueError(f"{env_name} must be between 1 and 65535, got {port}")
     return port
+
+
+def _parse_timeout_seconds(env_name: str, default: float) -> float:
+    raw = (os.getenv(env_name) or str(default)).strip()
+    try:
+        timeout = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{env_name} must be a positive number of seconds, got {raw!r}") from exc
+    if timeout <= 0:
+        raise ValueError(f"{env_name} must be greater than zero, got {timeout}")
+    return timeout
 
 
 def _probe_host(bind_host: str) -> str:
@@ -116,7 +128,7 @@ def _wait_for_port(
     proc: subprocess.Popen[str],
     forwarder: _ProcessOutputForwarder,
     shutdown_event: threading.Event,
-    timeout_seconds: float = 20.0,
+    timeout_seconds: float = DEFAULT_MCP_STARTUP_TIMEOUT_SECONDS,
 ) -> bool:
     """Wait until MCP accepts connections on host:port.
 
@@ -167,6 +179,10 @@ def main() -> int:
     api_port = _parse_port("PORT", "8000")
     mcp_host = (os.getenv("MCP_HOST") or "127.0.0.1").strip()
     mcp_port = _parse_port("MCP_PORT", "8001")
+    mcp_startup_timeout = _parse_timeout_seconds(
+        "MCP_STARTUP_TIMEOUT_SECONDS",
+        DEFAULT_MCP_STARTUP_TIMEOUT_SECONDS,
+    )
     probe_host = _probe_host(mcp_host)
 
     env = os.environ.copy()
@@ -211,7 +227,10 @@ def main() -> int:
     api_forwarder: _ProcessOutputForwarder | None = None
 
     try:
-        _log(f"Starting MCP server on {mcp_host}:{mcp_port} (cwd={PROJECT_ROOT})")
+        _log(
+            f"Starting MCP server on {mcp_host}:{mcp_port} "
+            f"(startup timeout={mcp_startup_timeout:.0f}s, cwd={PROJECT_ROOT})"
+        )
         mcp_proc = subprocess.Popen(
             mcp_cmd,
             cwd=str(PROJECT_ROOT),
@@ -230,6 +249,7 @@ def main() -> int:
             mcp_proc,
             mcp_forwarder,
             shutdown_event,
+            timeout_seconds=mcp_startup_timeout,
         )
         if not ready:
             _log(f"Shutdown requested (signal {received_signal[0] if received_signal else 'unknown'}) before MCP became ready")
