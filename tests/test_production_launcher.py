@@ -16,13 +16,19 @@ def test_mcp_startup_timeout_defaults_to_two_minutes(monkeypatch):
     ) == 120.0
 
 
+def test_blank_mcp_startup_timeout_uses_default(monkeypatch):
+    monkeypatch.setenv("MCP_STARTUP_TIMEOUT_SECONDS", "")
+
+    assert _parse_timeout_seconds("MCP_STARTUP_TIMEOUT_SECONDS", 120.0) == 120.0
+
+
 def test_mcp_startup_timeout_accepts_positive_custom_value(monkeypatch):
     monkeypatch.setenv("MCP_STARTUP_TIMEOUT_SECONDS", "180")
 
     assert _parse_timeout_seconds("MCP_STARTUP_TIMEOUT_SECONDS", 120.0) == 180.0
 
 
-@pytest.mark.parametrize("value", ["", "abc", "0", "-1", "nan", "inf", "-inf"])
+@pytest.mark.parametrize("value", ["abc", "0", "-1", "nan", "inf", "-inf"])
 def test_mcp_startup_timeout_rejects_invalid_values(monkeypatch, value):
     monkeypatch.setenv("MCP_STARTUP_TIMEOUT_SECONDS", value)
 
