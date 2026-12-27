@@ -1,0 +1,35 @@
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import declarative_base, sessionmaker
+
+DATABASE_URL = "sqlite:///./twiggy.db"
+
+engine = create_engine(
+    DATABASE_URL,
+    connect_args={"check_same_thread": False}
+)
+
+SessionLocal = sessionmaker(
+    autocommit=False,
+    autoflush=False,
+    bind=engine
+)
+
+Base = declarative_base()
+
+
+def ensure_schema():
+    with engine.begin() as connection:
+        columns = connection.execute(text("PRAGMA table_info(users)")).fetchall()
+        if columns and not any(column[1] == "address" for column in columns):
+            connection.execute(text("ALTER TABLE users ADD COLUMN address VARCHAR"))
+
+
+ensure_schema()
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()

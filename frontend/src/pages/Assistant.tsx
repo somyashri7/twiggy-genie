@@ -1,0 +1,214 @@
+import { useEffect, useRef, useState } from 'react'
+import { Bot, Send, Trash2, User } from 'lucide-react'
+import toast from 'react-hot-toast'
+import { agentService } from '../services/agentService'
+import { getErrorMessage } from '../services/api'
+import { useCart } from '../context/CartContext'
+import type { Restaurant } from '../types'
+import CartSummary from '../components/assistant/CartSummary'
+import ResponseRenderer from '../components/assistant/ResponseRenderer'
+
+interface ChatMessage {
+  role: 'user' | 'assistant'
+  content: string
+  trace?: Array<{ name: string; arguments: Record<string, unknown>; status: string; result?: unknown }>
+}
+
+const greeting: ChatMessage = {
+  role: 'assistant',
+  content: 'I’m Twiggy. Tell me what you’re craving, where you are, or what you need to avoid. I’ll help you choose thoughtfully.',
+}
+
+function readSavedMessages(): ChatMessage[] {
+  try {
+    const saved = sessionStorage.getItem('twiggy_agent_messages')
+    if (!saved) return [greeting]
+    const parsed: unknown = JSON.parse(saved)
+    if (!Array.isArray(parsed)) return [greeting]
+    const valid = parsed.flatMap(item => {
+      if (!item || typeof item !== 'object') return []
+      const saved = item as Partial<ChatMessage>
+      if ((saved.role !== 'user' && saved.role !== 'assistant') || typeof saved.content !== 'string') return []
+      const trace = Array.isArray(saved.trace)
+        ? saved.trace.filter(tool => Boolean(
+          tool &&
+          typeof tool.name === 'string' &&
+          typeof tool.status === 'string' &&
+          tool.arguments &&
+          typeof tool.arguments === 'object' &&
+          !Array.isArray(tool.arguments),
+        ))
+        : undefined
+      return [{ role: saved.role, content: saved.content, trace }]
+    })
+    return valid.length ? valid : [greeting]
+  } catch {
+    return [greeting]
+  }
+}
+
+export default function Assistant() {
+  const [messages, setMessages] = useState<ChatMessage[]>(readSavedMessages)
+  const [input, setInput] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [confirmingOrder, setConfirmingOrder] = useState(false)
+  const [loadingRestaurantId, setLoadingRestaurantId] = useState<string>()
+  const endRef = useRef<HTMLDivElement>(null)
+  const [conversationId, setConversationId] = useState<string>(() => {
+    try {
+      return sessionStorage.getItem('twiggy_agent_conversation_id') || ''
+    } catch {
+      return ''
+    }
+  })
+  const { refreshCart } = useCart()
+
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ behavior: 'smooth' })
+  }, [messages, loading])
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem('twiggy_agent_messages', JSON.stringify(messages))
+    } catch {
+      toast.error('Conversation history could not be saved in this browser session.')
+    }
+  }, [messages])
+
+  const send = async (text = input, isOrderConfirmation = false) => {
+    const content = text.trim()
+    if (!content || loading) return
+    setMessages(current => [...current, { role: 'user', content }])
+    setInput('')
+    setLoading(true)
+    setConfirmingOrder(isOrderConfirmation)
+    try {
+    let streamedReply = ''
+    let streamedTools: ChatMessage['trace'] = []
+    setMessages(current => [...current, { role: 'assistant', content: '' }])
+    const response = await agentService.sendStream(
+      content,
+      conversationId || undefined,
+      event => {
+        if (event.type === 'token') {
+          streamedReply += event.text
+          setMessages(current => {
+            const next = [...current]
+            const assistantIndex = next.findLastIndex(message => message.role === 'assistant')
+            if (assistantIndex >= 0) next[assistantIndex] = { role: 'assistant', content: streamedReply, trace: streamedTools }
+            return next
+          })
+        }
+        if (event.type === 'tool') {
+          streamedTools = [...(streamedTools || []), event.tool]
+        }
+      },
+    )
+      setConversationId(response.conversation_id)
+      try {
+        sessionStorage.setItem('twiggy_agent_conversation_id', response.conversation_id)
+      } catch {
+        toast.error('Conversation continuity is unavailable in this browser session.')
+      }
+      const cartChanged = response.cart || response.tool_calls.some(tool =>
+        ['add_to_cart', 'view_cart', 'place_order'].includes(tool.name),
+      )
+      if (cartChanged) {
+        try {
+          await refreshCart()
+        } catch {
+          toast.error('Your message was received, but the cart could not be refreshed.')
+        }
+      }
+      setMessages(current => {
+        const next = [...current]
+        const assistantIndex = next.findLastIndex(message => message.role === 'assistant')
+        if (assistantIndex >= 0) next[assistantIndex] = {
+          role: 'assistant',
+          content: response.reply,
+          trace: response.tool_calls,
+        }
+        return next
+      })
+    } catch (error) {
+      const message = getErrorMessage(error)
+      toast.error(message)
+      setMessages(current => [...current, {
+        role: 'assistant',
+        content: message,
+      }])
+    } finally {
+      setLoading(false)
+      setConfirmingOrder(false)
+    }
+  }
+
+  const viewMenu = async (restaurant: Restaurant) => {
+    setLoadingRestaurantId(restaurant.id)
+    try {
+      await send(`Please use get_menu to retrieve the current menu for ${restaurant.name}, restaurant ID ${restaurant.id}.`)
+    } finally {
+      setLoadingRestaurantId(undefined)
+    }
+  }
+
+  const confirmOrder = (highValueAcknowledged: boolean) => {
+    const confirmation = highValueAcknowledged
+      ? 'Yes, I explicitly confirm this order above ₹2,000. Place the order now.'
+      : 'Yes, I confirm the order preview. Place the order now.'
+    void send(confirmation, true)
+  }
+
+  const clearConversation = () => {
+    setMessages([greeting])
+    setConversationId('')
+    try {
+      sessionStorage.removeItem('twiggy_agent_messages')
+      sessionStorage.removeItem('twiggy_agent_conversation_id')
+    } catch {
+      toast.error('Could not clear this browser session’s saved conversation.')
+    }
+  }
+
+  return (
+    <div className="chat-page">
+      <aside className="chat-aside">
+        <div className="chat-brand"><span><Bot size={20} /></span><div><strong>Twiggy</strong><small>Food concierge</small></div></div>
+        <div className="suggestion-list"><span className="eyebrow">Try asking</span>{[
+          'Find vegetarian food under ₹500',
+          'Suggest something with paneer',
+          'I want something less spicy',
+          'Show my cart',
+        ].map(prompt => <button key={prompt} onClick={() => send(prompt)}>{prompt}</button>)}</div>
+        <CartSummary />
+        <button className="clear-chat" onClick={clearConversation}><Trash2 size={16} />Clear conversation</button>
+      </aside>
+      <section className="chat-panel">
+        <div className="chat-header"><div><span className="status-dot" /><span><strong>Twiggy Genie</strong><small>AI food assistant</small></span></div></div>
+        <div className="chat-messages">
+          {messages.map((message, index) => (
+            <div className={`chat-message ${message.role}`} key={index}>
+              <div className="message-avatar">{message.role === 'assistant' ? <Bot size={18} /> : <User size={18} />}</div>
+              <div className="message-content">
+                {message.content && <p>{message.content}</p>}
+                {message.role === 'assistant' && <ResponseRenderer
+                  tools={message.trace || []}
+                  onViewMenu={viewMenu}
+                  loadingRestaurantId={loadingRestaurantId}
+                  onConfirmOrder={confirmOrder}
+                  confirmingOrder={confirmingOrder}
+                />}
+              </div>
+            </div>
+          ))}
+          {loading && <div className="chat-message assistant"><div className="message-avatar"><Bot size={18} /></div><div className="typing"><span /><span /><span /></div><span className="typing-label">{confirmingOrder ? 'Confirming your order…' : loadingRestaurantId ? 'Opening the restaurant menu…' : 'Finding something delicious…'}</span></div>}
+          <div ref={endRef} />
+        </div>
+        <form className="chat-input" onSubmit={event => { event.preventDefault(); void send() }}>
+          <input value={input} onChange={event => setInput(event.target.value)} placeholder="Ask for a dish, restaurant or order update…" />
+          <button disabled={!input.trim() || loading} aria-label="Send message"><Send size={18} /></button>
+        </form>
+      </section>
+    </div>
+  )
+}

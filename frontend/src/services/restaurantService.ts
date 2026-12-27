@@ -1,0 +1,17 @@
+import { api } from './api'
+import type { Restaurant, Dish } from '../types'
+
+export interface RestaurantSearchParams {
+  city: string
+  diet?: string
+  max_price?: number
+  allergens?: string[]
+  min_rating?: number
+}
+
+export const restaurantService = {
+  search: (params: RestaurantSearchParams) =>
+    api.get<{ total: number; restaurants: Restaurant[] }>('/restaurants/search', { params }).then(r => r.data),
+  getMenu: (restaurantId: string) =>
+    api.get<{ restaurant: Restaurant; total_dishes: number; menu: Dish[] }>(`/restaurants/${restaurantId}/menu`).then(r => r.data),
+}
